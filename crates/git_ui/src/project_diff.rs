@@ -184,6 +184,52 @@ impl ProjectDiff {
         }
     }
 
+    pub fn deploy_at_project_path(
+        workspace: &mut Workspace,
+        project_path: ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        telemetry::event!("Git Diff Opened", source = "Agent Panel");
+        let existing = workspace.items_of_type::<Self>(cx).next();
+        let project_diff = if let Some(existing) = existing {
+            workspace.activate_item(&existing, true, true, window, cx);
+            existing
+        } else {
+            let workspace_handle = cx.entity();
+            let project_diff =
+                cx.new(|cx| Self::new(workspace.project().clone(), workspace_handle, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        };
+        // The diff shows one repository at a time, and the file may belong to another one, such
+        // as a linked worktree nested inside the project.
+        let owning_repo = workspace
+            .project()
+            .read(cx)
+            .git_store()
+            .read(cx)
+            .repository_and_path_for_project_path(&project_path, cx)
+            .map(|(repo, _)| repo);
+        project_diff.update(cx, |project_diff, cx| {
+            if let Some(owning_repo) = owning_repo {
+                let needs_switch = project_diff
+                    .repo(cx)
+                    .is_none_or(|current| current.read(cx).id != owning_repo.read(cx).id);
+                if needs_switch {
+                    project_diff.set_repo(Some(owning_repo), cx);
+                }
+            }
+            project_diff.move_to_project_path(&project_path, window, cx);
+        });
+    }
+
     pub fn autoscroll(&self, cx: &mut Context<Self>) {
         self.diff.update(cx, |diff, cx| diff.autoscroll(cx));
     }
