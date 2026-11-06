@@ -6084,7 +6084,7 @@ impl AgentPanel {
                         menu = menu
                             .action("Settings", Box::new(OpenSettings))
                             .separator()
-                            .action("Toggle Threads Sidebar", Box::new(ToggleWorkspaceSidebar));
+                            .action("Toggle Workspaces Panel", Box::new(ToggleWorkspaceSidebar));
 
                         let auth_status = conversation_view
                             .as_ref()
