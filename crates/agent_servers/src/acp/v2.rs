@@ -219,7 +219,8 @@ struct ConnectionRuntime {
 }
 
 struct StdioStartup {
-    child: transport::OwnedChild,
+    /// `None` when the agent runs in an agent host, which outlives Zed.
+    child: Option<transport::OwnedChild>,
     stderr_task: Shared<Task<()>>,
     runtime: Rc<RefCell<Option<ConnectionRuntime>>>,
     drain: Option<futures::channel::oneshot::Sender<LocalBoxFuture<'static, ()>>>,
@@ -237,15 +238,27 @@ impl AcpV2Connection {
             command,
             installation_lease,
         } = command;
+        // Claude Code's turns, subagents and background commands can run for a
+        // long time, so its sessions are kept going in an agent host when Zed
+        // quits, and a reopened Zed resumes them where they are.
+        let hosted = agent_id.as_ref() == crate::CLAUDE_AGENT_ID;
         let transport::StdioProcess {
             child,
+            status,
             incoming,
             outgoing,
             stderr,
             debug_log,
-        } = transport::spawn_stdio(&project, command, cx)?;
-        let mut child = transport::OwnedChild(child);
-        let status = child.exit_status(installation_lease);
+        } = transport::spawn_stdio(&project, command, hosted, cx).await?;
+        let child = child.map(transport::OwnedChild);
+        let status = status
+            .map(move |result| {
+                // Threads can keep a connection alive long after its agent has exited,
+                // so the lease is released here rather than with the connection.
+                drop(installation_lease);
+                result.map_err(|error| anyhow!("failed to wait for agent server exit: {error}"))
+            })
+            .boxed_local();
         let stderr_task = cx
             .background_spawn(async move {
                 stderr.await.log_err();
@@ -326,7 +339,7 @@ impl AcpV2Connection {
         let (runtime, child, stderr_task, drain_sender) = match startup {
             Some(startup) => (
                 startup.runtime,
-                Some(startup.child),
+                startup.child,
                 startup.stderr_task,
                 startup.drain,
             ),
