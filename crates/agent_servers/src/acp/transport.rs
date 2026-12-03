@@ -30,21 +30,20 @@ impl Drop for OwnedChild {
     }
 }
 
-impl OwnedChild {
-    pub(super) fn exit_status(
-        &mut self,
-        installation_lease: Option<AgentInstallationLease>,
-    ) -> ProcessStatus {
-        self.0
-            .status()
-            .map(move |status| {
-                // Threads can keep a connection alive long after its agent has exited,
-                // so the lease is released here rather than with the connection.
-                drop(installation_lease);
-                status.map_err(|error| anyhow!("failed to wait for agent server exit: {error}"))
-            })
-            .boxed_local()
-    }
+/// Holds the agent's installation lease until `status` resolves, which is when the agent
+/// exits, or for a hosted agent when its agent host connection ends.
+pub(super) fn status_releasing_lease(
+    status: LocalBoxFuture<'static, io::Result<ExitStatus>>,
+    installation_lease: Option<AgentInstallationLease>,
+) -> ProcessStatus {
+    status
+        .map(move |status| {
+            // Threads can keep a connection alive long after its agent has exited,
+            // so the lease is released here rather than with the connection.
+            drop(installation_lease);
+            status.map_err(|error| anyhow!("failed to wait for agent server exit: {error}"))
+        })
+        .boxed_local()
 }
 
 pub(super) struct StdioProcess {
@@ -300,7 +299,8 @@ mod tests {
                 .expect("spawn agent"),
         );
         let stdin = child.0.stdin.take().expect("take stdin");
-        let exit_status = child.exit_status(Some(installation_lease));
+        let exit_status =
+            status_releasing_lease(child.0.status().boxed_local(), Some(installation_lease));
         assert!(
             AgentInstallationLease::is_held_for(fs.as_ref(), &version_dir)
                 .await

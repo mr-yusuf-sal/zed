@@ -15,7 +15,7 @@ use ui::{
     prelude::*,
     utils::{TRAFFIC_LIGHT_PADDING, platform_title_bar_height},
 };
-use workspace::MultiWorkspace;
+use workspace::{MultiWorkspace, SidebarSide};
 
 use crate::platforms::{platform_linux, platform_windows};
 

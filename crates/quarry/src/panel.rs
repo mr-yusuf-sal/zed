@@ -2262,7 +2262,7 @@ impl QuarryPanel {
                             .color(Color::Muted),
                     )
                     .child(
-                        Label::new(SharedString::from(folder.clone()))
+                        Label::new(SharedString::from(folder))
                             .size(LabelSize::Small)
                             .truncate(),
                     )

@@ -74,7 +74,7 @@ use workspace::{
     notifications::NotificationId,
 };
 
-use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
+use git_ui_core::worktree_labels::{WorkspaceMenuWorktreeLabel, workspace_menu_worktree_labels};
 use git_ui_core::worktree_picker::WorktreePicker;
 use git_ui_core::worktree_service::{RemoteBranchName, worktree_create_targets};
 use zed_actions::editor::{MoveDown, MoveUp};
@@ -883,40 +883,6 @@ fn git_project_group_key(workspace: &Entity<Workspace>, cx: &App) -> ProjectGrou
     )
 }
 
-fn worktree_creation_base_workspaces(
-    project_group_key: &ProjectGroupKey,
-    active_workspace: Option<&Entity<Workspace>>,
-    open_workspaces: &[Entity<Workspace>],
-    cx: &App,
-) -> Vec<(Entity<Workspace>, bool)> {
-    let mut git_project_group_keys = Vec::new();
-    let mut base_workspaces = Vec::new();
-    if let Some(active_workspace) =
-        active_workspace.filter(|workspace| open_workspaces.contains(workspace))
-    {
-        git_project_group_keys.push(git_project_group_key(active_workspace, cx));
-        base_workspaces.push(active_workspace.clone());
-    } else {
-        for workspace in open_workspaces {
-            let git_project_group_key = git_project_group_key(workspace, cx);
-            if !git_project_group_keys.contains(&git_project_group_key) {
-                git_project_group_keys.push(git_project_group_key);
-                base_workspaces.push(workspace.clone());
-            }
-        }
-    }
-    let names_every_base_workspace = base_workspaces.len() > 1;
-    base_workspaces
-        .into_iter()
-        .zip(git_project_group_keys)
-        .map(|(base_workspace, git_project_group_key)| {
-            let is_named =
-                names_every_base_workspace || git_project_group_key != *project_group_key;
-            (base_workspace, is_named)
-        })
-        .collect()
-}
-
 fn root_paths_tooltip(root_paths: impl IntoIterator<Item = impl AsRef<Path>>) -> SharedString {
     root_paths
         .into_iter()
@@ -1147,11 +1113,8 @@ fn add_new_thread_in_entries(
                         .map(|branch| branch.name().to_string())
                 });
                 let default_branch = sidebar
-                    .read_with(submenu_cx, |sidebar, _| {
-                        match sidebar.worktree_default_branches.get(&key) {
-                            Some(DefaultBranchCache::Resolved(branch)) => branch.clone(),
-                            _ => None,
-                        }
+                    .read_with(submenu_cx, |sidebar, cx| {
+                        sidebar.worktree_default_branch(&base_workspace, cx)
                     })
                     .ok()
                     .flatten();

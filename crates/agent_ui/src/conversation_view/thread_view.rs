@@ -49,7 +49,7 @@ use language_model::{
 };
 use notifications::status_toast::StatusToast;
 use project::ResolvedPath;
-use settings::{update_settings_file, update_settings_file_with_completion};
+use settings::update_settings_file_with_completion;
 use terminal::terminal_settings::TerminalSettings;
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
@@ -6156,7 +6156,7 @@ impl ThreadView {
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
                         // An entry's end slot is only shown when the menu has an end slot
                         // action.
-                        menu = menu.end_slot_action(Box::new(menu::EndSlot));
+                        menu = menu.end_slot_action(Box::new(menu::SecondaryConfirm));
                         let entry = |row: &RunningWorkRow| {
                             // The menu has no indentation of its own, so the tree is drawn
                             // in the label.

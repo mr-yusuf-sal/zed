@@ -12,9 +12,6 @@ pub use platform_title_bar::{
     ShowNextWindowTab, ShowPreviousWindowTab,
 };
 use platform_title_bar::{SystemWindowTabs, TitleBarSettings};
-use project::{
-    WorktreePaths, delta_checkout_short_name, linked_worktree_short_name, repo_identity_path,
-};
 
 #[cfg(not(target_os = "macos"))]
 use crate::application_menu::{
@@ -27,7 +24,7 @@ use command_palette_hooks::CommandPaletteFilter;
 
 use gpui::{
     Action, Anchor, Animation, AnimationExt, AnyElement, AnyView, App, Context, Element, Entity,
-    Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity, Window, actions, div,
     pulsating_between,
 };
@@ -41,7 +38,6 @@ use remote::RemoteConnectionOptions;
 use settings::{Settings as _, SettingsStore};
 
 use std::any::TypeId;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use theme::ActiveTheme;
@@ -894,23 +890,9 @@ impl TitleBar {
     }
 }
 
-fn delta_checkout_identity<'a>(
-    worktree_paths: &'a WorktreePaths,
-    folder_path: &Path,
-    path_style: PathStyle,
-) -> Option<(&'a Path, SharedString)> {
-    let clone = worktree_paths.delta_clone(folder_path)?;
-    let worktree_name = delta_checkout_short_name(clone, folder_path, path_style)?;
-    let (source_path, _) = worktree_paths
-        .ordered_pairs()
-        .find(|(_, folder)| folder.as_path() == folder_path)?;
-    Some((source_path, worktree_name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fs::Fs as _;
     use gpui::{
         AnyWindowHandle, Empty, EntityId, SystemWindowTab, SystemWindowTabController,
         TestAppContext, VisualTestContext,
@@ -1027,61 +1009,6 @@ mod tests {
         left: false,
         right: false,
     };
-
-    #[gpui::test]
-    async fn test_delta_checkout_identity(cx: &mut TestAppContext) {
-        let (_workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
-        let fs = fs::FakeFs::new(cx.executor());
-        let source = Path::new(util::path!("/repo"));
-        let clone = Path::new(util::path!("/store/clones/thread-alpha/repo.git"));
-        let checkout = Path::new(util::path!("/store/worktrees/thread-alpha/repo"));
-        let source_objects = source.join(".git").join("objects");
-        for directory in [
-            source_objects.clone(),
-            clone.join("delta"),
-            clone.join("objects").join("info"),
-            checkout.to_path_buf(),
-        ] {
-            fs.create_dir(&directory).await.unwrap();
-        }
-        for (file, content) in [
-            (
-                source.join(".git").join("HEAD"),
-                "ref: refs/heads/main\n".to_string(),
-            ),
-            (clone.join("HEAD"), "ref: refs/heads/feature\n".to_string()),
-            (clone.join("delta").join("copy-baseline"), String::new()),
-            (
-                clone.join("objects").join("info").join("alternates"),
-                format!("{}\n", source_objects.display()),
-            ),
-            (
-                checkout.join(".git"),
-                format!("gitdir: {}\n", clone.display()),
-            ),
-        ] {
-            fs.insert_file(file, content.into_bytes()).await;
-        }
-        let project = Project::test(fs, [source, checkout], cx).await;
-        project
-            .update(cx, |project, cx| project.git_scans_complete(cx))
-            .await;
-
-        let identities = project.read_with(cx, |project, cx| {
-            let worktree_paths = project.worktree_paths(cx);
-            [source, checkout].map(|folder_path| {
-                delta_checkout_identity(&worktree_paths, folder_path, PathStyle::local())
-                    .map(|(source_path, worktree_name)| (source_path.to_path_buf(), worktree_name))
-            })
-        });
-        assert_eq!(
-            identities,
-            [
-                None,
-                Some((source.to_path_buf(), SharedString::from("thread-alpha")))
-            ]
-        );
-    }
 
     async fn init_test(
         visibility: TitleBarVisibility,

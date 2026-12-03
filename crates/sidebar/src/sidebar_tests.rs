@@ -33,6 +33,7 @@ use std::{
 };
 use util::{path_list::PathList, rel_path::rel_path};
 use workspace::{
+    FocusWorkspaceSidebar,
     dock::{DockPosition, PanelEvent, test::TestPanel},
     item::test::TestItem,
 };
@@ -598,53 +599,6 @@ async fn test_project_menu_of_a_group_with_delta_checkouts(cx: &mut TestAppConte
             .cloned()
             .collect::<Vec<_>>()
     });
-    let mut creation_bases = Vec::new();
-    for active_workspace in [&workspaces[0], &workspaces[6], &workspaces[3]] {
-        creation_bases.push(cx.update(|_, cx| {
-            let mut bases = worktree_creation_base_workspaces(
-                &project_group_keys[0],
-                Some(active_workspace),
-                &group_workspaces,
-                cx,
-            )
-            .into_iter()
-            .map(|(workspace, is_named)| {
-                (
-                    git_project_group_key(&workspace, cx)
-                        .path_list()
-                        .paths()
-                        .to_vec(),
-                    is_named,
-                )
-            })
-            .collect::<Vec<_>>();
-            bases.sort();
-            bases
-        }));
-    }
-    let source_identity = vec![PathBuf::from(util::path!("/repo"))];
-    let clone_identity = |name: &str| {
-        vec![
-            Path::new(util::path!("/repo/.delta/clones"))
-                .join(name)
-                .join("repo.git"),
-        ]
-    };
-    assert_eq!(
-        creation_bases,
-        [
-            vec![(clone_identity("b"), true)],
-            vec![(source_identity.clone(), false)],
-            vec![
-                (source_identity, true),
-                (clone_identity("a"), true),
-                (clone_identity("b"), true),
-            ],
-        ],
-        "a worktree is created in the active checkout, or offered once per repository of the \
-         group; a base other than the group's own repository is named"
-    );
-
     cx.run_until_parked();
     let open_worktree_roots = group_workspaces
         .iter()

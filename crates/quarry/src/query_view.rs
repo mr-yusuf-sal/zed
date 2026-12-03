@@ -1386,7 +1386,7 @@ impl QueryView {
         let engine = self.config.engine;
         PopoverMenu::new("quarry-templates")
             .trigger(
-                IconButton::new("quarry-templates-trigger", IconName::TextSnippet)
+                IconButton::new("quarry-templates-trigger", IconName::FileCode)
                     .icon_size(IconSize::Small)
                     .tooltip(Tooltip::text("Insert a Template")),
             )

@@ -697,14 +697,7 @@ impl AcpConnection {
                 .context("Failed to receive ACP connection handle")
         }
         .boxed_local();
-        let status_fut = status
-            .map(move |status| {
-                // Threads can keep a connection alive long after its agent has exited,
-                // so the lease is released here rather than with the connection.
-                drop(installation_lease);
-                status.map_err(|error| anyhow!("failed to wait for agent server exit: {error}"))
-            })
-            .boxed_local();
+        let status_fut = transport::status_releasing_lease(status, installation_lease);
         let (connection, status_fut, _) = runtime::race_startup(
             connection_rx,
             status_fut,
@@ -1192,7 +1185,7 @@ impl AcpConnection {
                         }
                     };
 
-                    if thread.upgrade().is_some() {
+                    if let Some(loaded_thread) = thread.upgrade() {
                         {
                             let mut sessions = connection_state.sessions.borrow_mut();
                             let Some(session) = sessions

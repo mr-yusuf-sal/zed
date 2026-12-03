@@ -251,14 +251,7 @@ impl AcpV2Connection {
             debug_log,
         } = transport::spawn_stdio(&project, command, hosted, cx).await?;
         let child = child.map(transport::OwnedChild);
-        let status = status
-            .map(move |result| {
-                // Threads can keep a connection alive long after its agent has exited,
-                // so the lease is released here rather than with the connection.
-                drop(installation_lease);
-                result.map_err(|error| anyhow!("failed to wait for agent server exit: {error}"))
-            })
-            .boxed_local();
+        let status = transport::status_releasing_lease(status, installation_lease);
         let stderr_task = cx
             .background_spawn(async move {
                 stderr.await.log_err();
