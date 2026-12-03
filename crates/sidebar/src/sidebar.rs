@@ -1080,7 +1080,7 @@ fn add_new_thread_in_entries(
                             sidebar.create_new_entry(&workspace, window, cx);
                         })
                         .ok();
-                    weak_menu.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+                    defer_menu_dismissal(&weak_menu, window, cx);
                 }
             },
         );
@@ -4426,7 +4426,7 @@ impl Sidebar {
                                             );
                                         })
                                         .ok();
-                                        weak_menu.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+                                        defer_menu_dismissal(&weak_menu, window, cx);
                                     }),
                             )
                         };
