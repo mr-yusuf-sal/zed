@@ -1335,7 +1335,7 @@ impl TerminalPanel {
                 .collect::<Vec<_>>()
             {
                 if pane != first_pane {
-                    source.center.remove(&pane, cx).log_err();
+                    source.center.remove(&pane).log_err();
                 }
             }
             source.active_pane = first_pane;

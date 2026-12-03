@@ -1418,7 +1418,7 @@ impl WorkingTreeChanges {
             target: RowTarget::File(file.repo_path.clone()),
         };
         let is_selected = self.is_selected(&selection);
-        let menu_selection = selection.clone();
+        let menu_selection = selection;
         let (id, stat_id, icon, tooltip) = if staged {
             (
                 "staged-change",
@@ -1483,9 +1483,7 @@ impl WorkingTreeChanges {
                                 })),
                         )
                     })
-                    .child({
-                        let repository_handle = repository_handle.clone();
-                        let repo_path = repo_path.clone();
+                    .child(
                         IconButton::new((id, row_index), icon)
                             .icon_size(IconSize::Small)
                             .tooltip(Tooltip::text(tooltip))
@@ -1497,8 +1495,8 @@ impl WorkingTreeChanges {
                                     !staged,
                                     cx,
                                 );
-                            }))
-                    }),
+                            })),
+                    ),
             )
             // A click selects, a double click opens the file's changes; see
             // `handle_row_click` for the modifiers.

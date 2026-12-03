@@ -2810,11 +2810,14 @@ impl GitGraph {
     /// rather than the graph going blank, and the selected commit is selected
     /// again once it is loaded.
     fn reload_after_ref_change(&mut self, cx: &mut Context<Self>) {
-        self.pending_select_sha = self
-            .selected_entry_idx
-            .filter(|idx| !self.is_uncommitted_row(*idx))
-            .and_then(|idx| self.graph_data.commits.get(idx))
-            .map(|commit| commit.data.sha);
+        // A commit asked for before the reload, but not loaded yet, wins over the selected row.
+        if self.pending_select_sha.is_none() {
+            self.pending_select_sha = self
+                .selected_entry_idx
+                .filter(|idx| !self.is_uncommitted_row(*idx))
+                .and_then(|idx| self.graph_data.commits.get(idx))
+                .map(|commit| commit.data.sha);
+        }
         if self.graph_data.commits.is_empty() {
             self.invalidate_state(cx);
             return;
@@ -4810,7 +4813,9 @@ Checked out in worktree {}",
         self.pending_select_sha = None;
         // The selection is kept as row indices, which mean other commits once
         // the graph is reloaded for a different source.
-        self.clear_selection(cx);
+        self.clear_selection();
+        cx.emit(ItemEvent::Edit);
+        cx.notify();
         self.invalidate_state(cx);
         self.fetch_initial_graph_data(cx);
         self.remember_selection(cx);
@@ -4865,7 +4870,9 @@ Checked out in worktree {}",
         self.log_source = LogSource::All;
         self.graph_data.uncommitted_parent = self.wanted_uncommitted_parent(cx);
         self.pending_select_sha = None;
-        self.clear_selection(cx);
+        self.clear_selection();
+        cx.emit(ItemEvent::Edit);
+        cx.notify();
         self.invalidate_state(cx);
         self.fetch_initial_graph_data(cx);
         self.remember_selection(cx);
@@ -5090,7 +5097,7 @@ Checked out in worktree {}",
         let (ahead, behind) = repository
             .as_ref()
             .and_then(|repository| repository.read(cx).branch.clone())
-            .and_then(|branch| branch.tracking_status())
+            .and_then(|branch| branch.upstream?.tracking.status())
             .map_or((0, 0), |status| (status.ahead, status.behind));
 
         // `git::Fetch`, `git::Pull` and `git::Push` act on the active
@@ -5267,7 +5274,9 @@ Checked out in worktree {}",
             };
         }
         if wanted.is_none() && self.uncommitted_selected {
-            self.clear_selection(cx);
+            self.clear_selection();
+            cx.emit(ItemEvent::Edit);
+            cx.notify();
         }
     }
 
@@ -5289,7 +5298,9 @@ Checked out in worktree {}",
     }
 
     fn select_uncommitted(&mut self, cx: &mut Context<Self>) {
-        self.clear_selection(cx);
+        self.clear_selection();
+        cx.emit(ItemEvent::Edit);
+        cx.notify();
         self.uncommitted_selected = true;
         self.table_interaction_state.update(cx, |state, cx| {
             state
@@ -8881,7 +8892,8 @@ Checked out in worktree {}",
             branch
                 .upstream
                 .as_ref()?
-                .stripped_ref_name()
+                .ref_name
+                .strip_prefix("refs/remotes/")
                 .map(|name| SharedString::from(name.to_string()))
         });
 
@@ -13207,7 +13219,7 @@ mod tests {
             graph.select_entry(1, ScrollStrategy::Nearest, cx);
             assert!(!graph.uncommitted_selected);
 
-            graph.clear_selection(cx);
+            graph.clear_selection();
             graph.select_uncommitted_by_default(cx);
             assert!(
                 !graph.uncommitted_selected,

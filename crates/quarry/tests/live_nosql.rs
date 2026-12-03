@@ -517,7 +517,7 @@ async fn find_key(driver: &RedisDriver, kind: &str) -> Option<ObjectNode> {
                 return Some(node);
             }
             if node.has_children {
-                pending.insert(0, node.path.clone());
+                pending.insert(0, node.path);
             }
         }
     }
