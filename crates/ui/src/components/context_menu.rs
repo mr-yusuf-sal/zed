@@ -97,6 +97,7 @@ pub struct ContextMenuEntry {
     end_slot_title: Option<SharedString>,
     end_slot_handler: Option<Rc<dyn Fn(Option<&FocusHandle>, &mut Window, &mut App)>>,
     show_end_slot_on_hover: bool,
+    end_slot_disabled: bool,
 }
 
 impl ContextMenuEntry {
@@ -119,6 +120,7 @@ impl ContextMenuEntry {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            end_slot_disabled: false,
         }
     }
 
@@ -188,6 +190,13 @@ impl ContextMenuEntry {
         self.end_slot_icon = Some(icon);
         self.end_slot_title = Some(title.into());
         self.end_slot_handler = Some(Rc::new(move |_, window, cx| handler(window, cx)));
+        self
+    }
+
+    /// Shows the end slot's button greyed out, with its title as the tooltip
+    /// saying why, rather than leaving the entry without it.
+    pub fn end_slot_disabled(mut self, disabled: bool) -> Self {
+        self.end_slot_disabled = disabled;
         self
     }
 
@@ -645,6 +654,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            end_slot_disabled: false,
         }));
         self
     }
@@ -676,6 +686,7 @@ impl ContextMenu {
             end_slot_title: Some(end_slot_title),
             end_slot_handler: Some(Rc::new(move |_, window, cx| end_slot_handler(window, cx))),
             show_end_slot_on_hover: false,
+            end_slot_disabled: false,
         }));
         self
     }
@@ -707,6 +718,7 @@ impl ContextMenu {
             end_slot_title: Some(end_slot_title),
             end_slot_handler: Some(Rc::new(move |_, window, cx| end_slot_handler(window, cx))),
             show_end_slot_on_hover: true,
+            end_slot_disabled: false,
         }));
         self
     }
@@ -751,6 +763,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            end_slot_disabled: false,
         }));
         self
     }
@@ -845,6 +858,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            end_slot_disabled: false,
         }));
         self
     }
@@ -878,6 +892,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            end_slot_disabled: false,
         }));
         self
     }
@@ -913,6 +928,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            end_slot_disabled: false,
         }));
         self
     }
@@ -1918,6 +1934,7 @@ impl ContextMenu {
             end_slot_title,
             end_slot_handler,
             show_end_slot_on_hover,
+            end_slot_disabled,
             secondary_handler: _,
         } = entry;
         let this = cx.weak_entity();
@@ -2186,11 +2203,16 @@ impl ContextMenu {
                                 let icon_button = IconButton::new("end-slot-icon", *icon)
                                     .shape(IconButtonShape::Square)
                                     .style(ButtonStyle::Subtle)
+                                    .disabled(*end_slot_disabled)
                                     .tooltip({
                                         let action_context = self.action_context.clone();
                                         let title = title.clone();
                                         let action = action.boxed_clone();
-                                        move |_window, cx| {
+                                        let disabled = *end_slot_disabled;
+                                        move |window, cx| {
+                                            if disabled {
+                                                return Tooltip::text(title.clone())(window, cx);
+                                            }
                                             action_context
                                                 .as_ref()
                                                 .map(|focus| {

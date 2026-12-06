@@ -455,8 +455,7 @@ impl ConfigOptionsView {
 impl Render for ConfigOptionsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
-            .min_w_0()
-            .flex_wrap()
+            .flex_none()
             .gap_1()
             .when(self.has_overflow, |this| {
                 this.child(self.render_overflow_menu(cx))

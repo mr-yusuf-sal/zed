@@ -5993,16 +5993,18 @@ impl ThreadView {
                             }),
                     )
                     .child(
+                        // One row however narrow the panel: the status on the right
+                        // shrinks and is clipped before the row could wrap, and the send
+                        // button stays at the end.
                         h_flex()
                             .w_full()
                             .min_w_0()
                             .flex_none()
-                            .flex_wrap()
                             .justify_between()
+                            .gap_1()
                             .child(
                                 h_flex()
-                                    .min_w_0()
-                                    .flex_wrap()
+                                    .flex_none()
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
                                     .child(self.render_follow_toggle(cx))
@@ -6016,8 +6018,10 @@ impl ThreadView {
                             )
                             .child(
                                 h_flex()
+                                    .flex_1()
                                     .min_w_0()
-                                    .flex_wrap()
+                                    .justify_end()
+                                    .overflow_x_hidden()
                                     .gap_1()
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
@@ -6157,6 +6161,10 @@ impl ThreadView {
                         // An entry's end slot is only shown when the menu has an end slot
                         // action.
                         menu = menu.end_slot_action(Box::new(menu::SecondaryConfirm));
+                        // A menu sizes itself to its widest entry, and a command can be
+                        // wider than the window, pushing the Stop buttons off screen. A
+                        // fixed width truncates the labels instead.
+                        menu = menu.fixed_width(rems(28.).into());
                         let entry = |row: &RunningWorkRow| {
                             // The menu has no indentation of its own, so the tree is drawn
                             // in the label.
@@ -6233,7 +6241,15 @@ impl ThreadView {
                                         window.dispatch_action(Box::new(menu::Cancel), cx);
                                     }
                                 }),
-                                _ => entry,
+                                // Stopping goes through the agent, which says what it lets
+                                // Zed stop.
+                                _ => entry
+                                    .end_slot(
+                                        IconName::Stop,
+                                        "The agent doesn't let Zed stop this",
+                                        |_, _| {},
+                                    )
+                                    .end_slot_disabled(true),
                             }
                         };
                         if !work.subagents.is_empty() {
@@ -6292,7 +6308,14 @@ impl ThreadView {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
-                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                .min_w_0()
+                .flex_shrink_1()
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
                 .tooltip(Tooltip::text(tooltip)),
         )
     }
