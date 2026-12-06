@@ -2496,7 +2496,11 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let mut args: Vec<OsString> = vec!["worktree".into(), "remove".into()];
+                // A single `--force` only overrides uncommitted changes; git
+                // wants it twice to also remove a locked worktree, such as one
+                // an agent locked while it worked in it and never unlocked.
                 if force {
+                    args.push("--force".into());
                     args.push("--force".into());
                 }
                 args.push("--".into());
@@ -7110,6 +7114,41 @@ mod tests {
         );
 
         // Force removal should succeed
+        repo.remove_worktree(worktree_path.clone(), true)
+            .await
+            .unwrap();
+
+        let worktrees = repo.worktrees().await.unwrap();
+        assert_eq!(worktrees.len(), 1);
+        assert!(!worktree_path.exists());
+
+        let worktree_path = worktrees_dir.join("locked-wt");
+        repo.create_worktree(
+            CreateWorktreeTarget::NewBranch {
+                branch_name: "locked-wt".to_string(),
+                base_sha: Some("HEAD".to_string()),
+            },
+            worktree_path.clone(),
+        )
+        .await
+        .unwrap();
+        git_command(
+            &repo_dir,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("lock"),
+                OsStr::new("--reason"),
+                OsStr::new("agent at work"),
+                worktree_path.as_os_str(),
+            ],
+        );
+
+        let result = repo.remove_worktree(worktree_path.clone(), false).await;
+        assert!(
+            result.is_err(),
+            "non-force removal of a locked worktree should fail"
+        );
+
         repo.remove_worktree(worktree_path.clone(), true)
             .await
             .unwrap();

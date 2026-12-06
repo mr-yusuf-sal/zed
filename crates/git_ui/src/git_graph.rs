@@ -95,6 +95,9 @@ const ABORT_OPERATION_DETAIL: &str = "The repository goes back to where it was b
 const HARD_RESET_WARNING: &str =
     "Uncommitted changes will be lost, and commits after this one will no longer be on the branch.";
 const GIT_SCRIPT_ALIAS: &str = "zed-graph-script";
+/// Prefix of the environment variables that carry a graph script's
+/// arguments. Like the todo list's variable, it can't start with `ZED_`.
+const GIT_SCRIPT_ARG_PREFIX: &str = "GIT_GRAPH_ARG_";
 /// Writes the todo list the graph built into the file `git rebase -i` asks
 /// the sequence editor to edit, instead of opening an editor. The variable
 /// can't start with `ZED_`: task resolution expands `$ZED_…` in env values
@@ -799,6 +802,32 @@ actions!(
 #[action(namespace = git_graph)]
 pub struct OpenAtCommit {
     pub sha: String,
+}
+
+/// Adds to `env` what makes `git zed-graph-script` run `script` in git's
+/// `sh` with `args` as its positional parameters. The arguments travel as
+/// environment variables, so no shell parses them on the way.
+fn git_script_env(
+    script: &str,
+    args: Vec<String>,
+    mut env: HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut positional_args = String::new();
+    for (index, arg) in args.into_iter().enumerate() {
+        let name = format!("{GIT_SCRIPT_ARG_PREFIX}{}", index + 1);
+        positional_args.push_str(&format!(" \"${name}\""));
+        env.insert(name, arg);
+    }
+    env.insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
+    env.insert(
+        "GIT_CONFIG_KEY_0".to_string(),
+        format!("alias.{GIT_SCRIPT_ALIAS}"),
+    );
+    env.insert(
+        "GIT_CONFIG_VALUE_0".to_string(),
+        format!("!f() {{\nset --{positional_args}\n{script}\n}}; f"),
+    );
+    env
 }
 
 fn timestamp_format() -> &'static [BorrowedFormatItem<'static>] {
@@ -6224,35 +6253,31 @@ Checked out in worktree {}",
         cx: &mut Context<Self>,
     ) {
         let label = format!("git {}", args.join(" "));
-        self.run_git_task(label, args, HashMap::default(), window, cx);
+        self.run_git_script_in_terminal(label, r#"git "$@""#, args, HashMap::default(), window, cx);
     }
 
     /// Runs a shell script through git in a terminal task, for operations
     /// that take more than one git command or a pipe. The script is handed to
     /// git as an alias set through the environment, so git's own `sh` runs it
-    /// on every platform, from the top of the work tree, and the user's shell
-    /// never has to quote it. `args` become `$1`, `$2`, ….
+    /// on every platform, from the top of the work tree. `args` become `$1`,
+    /// `$2`, ….
+    ///
+    /// The terminal joins a task's arguments into one command line for the
+    /// user's shell without quoting them, so PowerShell would take
+    /// `HEAD@{1}`, a message with spaces or a `$` apart. The arguments are
+    /// passed in the environment instead, and the command line is only
+    /// `git <alias>`, which no shell can misread.
     fn run_git_script_in_terminal(
         &mut self,
         label: String,
         script: &str,
         args: Vec<String>,
-        mut env: HashMap<String, String>,
+        env: HashMap<String, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        env.insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
-        env.insert(
-            "GIT_CONFIG_KEY_0".to_string(),
-            format!("alias.{GIT_SCRIPT_ALIAS}"),
-        );
-        env.insert(
-            "GIT_CONFIG_VALUE_0".to_string(),
-            format!("!f() {{\n{script}\n}}; f"),
-        );
-        let mut task_args = vec![GIT_SCRIPT_ALIAS.to_string()];
-        task_args.extend(args);
-        self.run_git_task(label, task_args, env, window, cx);
+        let env = git_script_env(script, args, env);
+        self.run_git_task(label, vec![GIT_SCRIPT_ALIAS.to_string()], env, window, cx);
     }
 
     fn run_git_task(
@@ -11033,6 +11058,49 @@ mod tests {
         verify_coverage(graph).context("coverage")?;
         verify_line_overlaps(graph).context("line overlaps")?;
         Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_git_script_env_passes_arguments_through_the_shell_verbatim() {
+        let args = vec![
+            "HEAD@{1}".to_string(),
+            "a message with spaces".to_string(),
+            "it's \"quoted\" $HOME `tick` ; & | @{x}".to_string(),
+            String::new(),
+        ];
+        let env = git_script_env(
+            r#"printf '%s\n' "$#" "$@""#,
+            args.clone(),
+            HashMap::default(),
+        );
+
+        // Tasks run through the user's shell, which is where arguments used to
+        // be split and expanded.
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("powershell.exe");
+            command.args(["-NoProfile", "-Command"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sh");
+            command.arg("-c");
+            command
+        };
+        let output = command
+            .arg(format!("git {GIT_SCRIPT_ALIAS}"))
+            .current_dir(std::env::temp_dir())
+            .envs(&env)
+            .output()
+            .expect("running git through the shell");
+        assert!(output.status.success(), "{output:?}");
+
+        let stdout = String::from_utf8(output.stdout).expect("utf-8 output");
+        let mut expected = vec![args.len().to_string()];
+        expected.extend(args);
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -929,7 +929,7 @@ fn single_repository_branch_name(workspace: &Entity<Workspace>, cx: &App) -> Opt
 
 fn remove_worktree_command(path: &Path, force: bool) -> String {
     if force {
-        format!("worktree remove --force {}", path.display())
+        format!("worktree remove --force --force {}", path.display())
     } else {
         format!("worktree remove {}", path.display())
     }
@@ -948,17 +948,28 @@ impl WorktreeRemoveForceDeletePrompt {
     }
 }
 
-const WORKTREE_REMOVE_FORCE_DELETE_PROMPTS: &[WorktreeRemoveForceDeletePrompt] =
-    &[WorktreeRemoveForceDeletePrompt {
+const WORKTREE_REMOVE_FORCE_DELETE_PROMPTS: &[WorktreeRemoveForceDeletePrompt] = &[
+    WorktreeRemoveForceDeletePrompt {
         required_error_substrings: &[
             "contains modified or untracked files",
             "use --force to delete it",
         ],
         message: dirty_worktree_force_delete_prompt,
-    }];
+    },
+    WorktreeRemoveForceDeletePrompt {
+        required_error_substrings: &["cannot remove a locked working tree"],
+        message: locked_worktree_force_delete_prompt,
+    },
+];
 
 fn dirty_worktree_force_delete_prompt(display_name: &str) -> String {
     format!("Worktree \"{display_name}\" contains modified or untracked files. Force delete it?")
+}
+
+fn locked_worktree_force_delete_prompt(display_name: &str) -> String {
+    format!(
+        "Worktree \"{display_name}\" is locked, for example by an agent working in it. Force delete it?"
+    )
 }
 
 fn force_delete_prompt_for_worktree_remove_error(
