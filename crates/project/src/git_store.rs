@@ -8874,6 +8874,13 @@ impl Repository {
             this.snapshot.branch_list = branch_list;
             this.snapshot.branch_list_error = branch_list_error;
             this.snapshot.remote_default_branch = remote_default_branch;
+            // The graph and the cached graph data ignore ref changes until `scan_id` is past the
+            // initial scan, which leaves it at exactly that threshold. Without a bump, a fetch in
+            // a repository that has not been rescanned since would update the ahead and behind
+            // counts while the graph kept the commits from before the fetch.
+            if head_changed || branch_list_changed {
+                this.snapshot.scan_id += 1;
+            }
             if head_changed {
                 cx.emit(RepositoryEvent::HeadChanged);
             }
@@ -9175,7 +9182,7 @@ impl Repository {
         remote: SharedString,
         rebase: bool,
         askpass: AskPassDelegate,
-        _cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<RemoteCommandOutput>> {
         let askpass_delegates = self.askpass_delegates.clone();
         let askpass_id = util::post_inc(&mut self.latest_askpass_id);
@@ -9190,7 +9197,7 @@ impl Repository {
             status.push_str(&format!(" {}", b));
         }
 
-        self.send_job(
+        let receiver = self.send_job(
             "pull",
             Some(status.into()),
             move |git_repo, cx| async move {
@@ -9232,7 +9239,28 @@ impl Repository {
                     }
                 }
             },
-        )
+        );
+
+        // Fetch and push refresh the branch list themselves, but a pull also moves HEAD and the
+        // working tree, so it gets a full rescan. Leaving that to the file watcher left the graph,
+        // the ahead and behind counts and the statuses stale whenever the watcher missed the
+        // pull's writes, until another pull or an unrelated change rescanned the repository.
+        // The worker runs jobs in order, so the scan sees the repository after the pull.
+        let scan_updates_tx =
+            self.git_store()
+                .and_then(|git_store| match &git_store.read(cx).state {
+                    GitStoreState::Local { downstream, .. } => Some(
+                        downstream
+                            .as_ref()
+                            .map(|downstream| downstream.updates_tx.clone()),
+                    ),
+                    _ => None,
+                });
+        if let Some(updates_tx) = scan_updates_tx {
+            self.schedule_scan(updates_tx, cx);
+        }
+
+        receiver
     }
 
     fn spawn_set_index_text_job(
