@@ -4203,7 +4203,6 @@ fn render_agent_markdown(
     code_span_resolver: &AgentCodeSpanResolver,
     cx: &App,
 ) -> MarkdownElement {
-    let workspace = workspace.clone();
     let worktree_roots = code_span_resolver.worktree_roots(cx);
     let resolver = code_span_resolver.clone();
     MarkdownElement::new(markdown, style)
@@ -4212,11 +4211,62 @@ fn render_agent_markdown(
             wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
             border: false,
         })
+        .image_element({
+            let workspace = workspace.clone();
+            let worktree_roots = worktree_roots.clone();
+            move |dest_url, range, cx| {
+                let path = media_viewer::local_media_path(dest_url, &worktree_roots)?;
+                if media_viewer::media_kind(&path) != Some(media_viewer::MediaKind::Video) {
+                    return None;
+                }
+                let workspace = workspace.clone();
+                Some(
+                    media_viewer::media_preview(("agent-markdown-video", range.start), &path, cx)
+                        .mr_1()
+                        .mb_1()
+                        .on_click(move |_, window, cx| {
+                            open_media(&workspace, vec![path.clone()], 0, window, cx);
+                        })
+                        .into_any_element(),
+                )
+            }
+        })
         .image_resolver(move |dest_url, _cx| resolve_agent_image(dest_url, &worktree_roots))
-        .on_url_click(move |text, window, cx| {
-            thread_view::open_link(text, &workspace, window, cx);
+        .on_image_click({
+            let workspace = workspace.clone();
+            move |dest_url, window, cx| {
+                // Inline `data:` images have no file to show.
+                if !dest_url.starts_with("data:") {
+                    thread_view::open_link(dest_url, &workspace, window, cx);
+                }
+            }
+        })
+        .on_url_click({
+            let workspace = workspace.clone();
+            move |text, window, cx| {
+                thread_view::open_link(text, &workspace, window, cx);
+            }
         })
         .on_code_span_link(move |text, cx| resolver.try_resolve(text, cx))
+}
+
+/// Shows local media files in the media viewer, starting at `paths[index]`.
+pub(crate) fn open_media(
+    workspace: &WeakEntity<Workspace>,
+    paths: Vec<PathBuf>,
+    index: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let items = paths
+        .into_iter()
+        .map(media_viewer::MediaSource::Path)
+        .collect();
+    workspace
+        .update(cx, |workspace, cx| {
+            media_viewer::open(workspace, items, index, window, cx)
+        })
+        .log_err();
 }
 
 /// Shared, cloneable handle for resolving inline markdown code spans like
@@ -4328,7 +4378,14 @@ impl AgentCodeSpanResolver {
             }
         }
 
-        None
+        // Agents often name media they made outside the project, like a
+        // render in a temp folder; those still open in the media viewer.
+        let roots = project
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+            .collect::<Vec<_>>();
+        let abs_path = media_viewer::local_media_path(trimmed, &roots)?;
+        Some(MentionUri::File { abs_path }.to_uri().to_string().into())
     }
 
     fn candidate_relative_paths(

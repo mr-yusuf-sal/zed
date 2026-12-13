@@ -1854,6 +1854,8 @@ pub struct MarkdownElement {
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
+    image_element: Option<Box<dyn Fn(&str, Range<usize>, &App) -> Option<AnyElement>>>,
+    on_image_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
     show_root_block_markers: bool,
     autoscroll: AutoscrollBehavior,
     /// Test-only hook to observe the laid-out text when this element is
@@ -1881,6 +1883,8 @@ impl MarkdownElement {
             on_checkbox_toggle: None,
             on_mermaid_zoom: None,
             image_resolver: None,
+            image_element: None,
+            on_image_click: None,
             show_root_block_markers: false,
             autoscroll: AutoscrollBehavior::Propagate,
             #[cfg(test)]
@@ -1983,6 +1987,27 @@ impl MarkdownElement {
         self
     }
 
+    /// Renders an image's destination as a custom element instead of an image,
+    /// for destinations `img` can't show, like videos. The range is the image's
+    /// source range, which is unique within the document.
+    pub fn image_element(
+        mut self,
+        render: impl Fn(&str, Range<usize>, &App) -> Option<AnyElement> + 'static,
+    ) -> Self {
+        self.image_element = Some(Box::new(render));
+        self
+    }
+
+    /// Makes images that aren't inside a link clickable, passing the image's
+    /// destination to `handler`.
+    pub fn on_image_click(
+        mut self,
+        handler: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_image_click = Some(Rc::new(handler));
+        self
+    }
+
     pub fn show_root_block_markers(mut self) -> Self {
         self.show_root_block_markers = true;
         self
@@ -2051,7 +2076,8 @@ impl MarkdownElement {
             .then(|| builder.rendered_links.last())
             .flatten()
             .map(|link| link.destination_url.clone());
-        let fallback_opens_image_url = enclosing_link_url.is_none();
+        let fallback_opens_image_url =
+            enclosing_link_url.is_none() && self.on_image_click.is_none();
 
         let image_element = {
             let image_start = range.start;
@@ -2094,6 +2120,13 @@ impl MarkdownElement {
                             });
                         }
                     })
+            } else if !self.style.prevent_mouse_interaction
+                && let Some(on_image_click) = self.on_image_click.clone()
+            {
+                let click_url = dest_url.clone();
+                wrapper
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| on_image_click(click_url.clone(), window, cx))
             } else {
                 wrapper
             };
@@ -2823,7 +2856,14 @@ impl Element for MarkdownElement {
                                 &parsed_markdown.events[index..],
                                 &parsed_markdown.source,
                             );
-                            if let Some(image) = images.get(&range.start) {
+                            if let Some(element) = self
+                                .image_element
+                                .as_ref()
+                                .and_then(|render| render(dest_url.as_ref(), range.clone(), cx))
+                            {
+                                current_img_block_range = Some(range.clone());
+                                builder.push_image_child(element);
+                            } else if let Some(image) = images.get(&range.start) {
                                 current_img_block_range = Some(range.clone());
                                 self.push_markdown_image(
                                     &mut builder,

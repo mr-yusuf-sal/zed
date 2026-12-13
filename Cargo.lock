@@ -532,6 +532,7 @@ dependencies = [
  "lru 0.16.4",
  "lsp",
  "markdown",
+ "media_viewer",
  "menu",
  "multi_buffer",
  "notifications",
@@ -11036,6 +11037,30 @@ dependencies = [
  "tempfile",
  "toml 0.5.11",
  "topological-sort",
+]
+
+[[package]]
+name = "media_viewer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "futures 0.3.34",
+ "gpui",
+ "image",
+ "log",
+ "menu",
+ "parking_lot",
+ "percent-encoding",
+ "settings",
+ "theme",
+ "theme_settings",
+ "ui",
+ "url",
+ "util",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "workspace",
 ]
 
 [[package]]

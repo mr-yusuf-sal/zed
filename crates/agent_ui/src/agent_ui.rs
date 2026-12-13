@@ -104,6 +104,12 @@ pub(crate) fn resolve_agent_image(
         ))));
     }
 
+    if let Some(path) = media_viewer::local_media_path(dest_url, worktree_roots) {
+        return Some(ImageSource::Resource(Resource::Path(Arc::from(
+            path.as_path(),
+        ))));
+    }
+
     let path = Path::new(dest_url);
     if path.is_absolute() && path.exists() {
         return Some(ImageSource::Resource(Resource::Path(Arc::from(path))));

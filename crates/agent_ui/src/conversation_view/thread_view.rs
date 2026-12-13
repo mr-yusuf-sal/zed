@@ -11178,6 +11178,7 @@ impl ThreadView {
                     )
                 }
             })
+            .children(self.render_sent_files(entry_ix, tool_call, cx))
             .children(tool_output_display);
 
         v_flex()
@@ -12943,6 +12944,29 @@ impl ThreadView {
             return Empty.into_any_element();
         };
 
+        if let Some(path) = media_viewer::local_media_path(
+            &resource_link.uri,
+            &self.code_span_resolver.worktree_roots(cx),
+        ) {
+            let workspace = self.workspace.clone();
+            return div()
+                .ml(rems(0.4))
+                .pl_2p5()
+                .border_l_1()
+                .border_color(self.tool_card_border_color(cx))
+                .child(
+                    media_viewer::media_preview(
+                        SharedString::from(format!("resource-link-preview-{uri}")),
+                        &path,
+                        cx,
+                    )
+                    .on_click(move |_, window, cx| {
+                        open_media(&workspace, vec![path.clone()], 0, window, cx);
+                    }),
+                )
+                .into_any_element();
+        }
+
         let label: SharedString = if let Some(abs_path) = is_file {
             // Split off an optional `#L<line>` fragment so the path still resolves.
             let (abs_path, fragment) = abs_path
@@ -13290,12 +13314,113 @@ impl ThreadView {
                 )
             })
             .child(
-                img(image)
-                    .max_w_96()
-                    .max_h_96()
-                    .object_fit(ObjectFit::ScaleDown),
+                div()
+                    .id(("agent-output-image-preview", entry_ix))
+                    .flex_none()
+                    .cursor_pointer()
+                    .tooltip(Tooltip::text("Open Image"))
+                    .on_click({
+                        let workspace = self.workspace.clone();
+                        let image = image.clone();
+                        move |_, window, cx| {
+                            let image = media_viewer::MediaSource::Image(image.clone());
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    media_viewer::open(workspace, vec![image], 0, window, cx)
+                                })
+                                .log_err();
+                        }
+                    })
+                    .child(
+                        img(image)
+                            .max_w_96()
+                            .max_h_96()
+                            .object_fit(ObjectFit::ScaleDown),
+                    ),
             )
             .into_any_element()
+    }
+
+    /// The files an agent sent with `SendUserFile`, shown the way the Claude
+    /// app shows them: media as previews that open in the media viewer, other
+    /// files as links.
+    fn render_sent_files(
+        &self,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if tool_call.tool_name.as_deref() != Some("SendUserFile") {
+            return None;
+        }
+        let input = tool_call.raw_input.as_ref()?;
+        let files = input.get("files")?.as_array()?;
+        let caption = input
+            .get("caption")
+            .and_then(|caption| caption.as_str())
+            .filter(|caption| !caption.trim().is_empty())
+            .map(|caption| SharedString::from(caption.to_string()));
+        // `attach` asks for a file card without a preview; clicking a media
+        // file's card still opens it in the media viewer.
+        let previews_allowed =
+            input.get("display").and_then(|display| display.as_str()) != Some("attach");
+        let roots = self.code_span_resolver.worktree_roots(cx);
+
+        let mut media = Vec::new();
+        let mut other_files = Vec::new();
+        for file in files.iter().filter_map(|file| file.as_str()) {
+            if previews_allowed && let Some(path) = media_viewer::local_media_path(file, &roots) {
+                media.push(path);
+            } else {
+                other_files.push(SharedString::from(file.to_string()));
+            }
+        }
+        if media.is_empty() && other_files.is_empty() {
+            return None;
+        }
+
+        let previews = media.iter().enumerate().map(|(index, path)| {
+            let workspace = self.workspace.clone();
+            let media = media.clone();
+            media_viewer::media_preview(("sent-file-preview", index), path, cx).on_click(
+                move |_, window, cx| {
+                    open_media(&workspace, media.clone(), index, window, cx);
+                },
+            )
+        });
+        let links = other_files.into_iter().enumerate().map(|(index, file)| {
+            let workspace = self.workspace.clone();
+            Button::new(("sent-file-link", index), file.clone())
+                .label_size(LabelSize::Small)
+                .color(Color::Muted)
+                .truncate(true)
+                .start_icon(
+                    Icon::new(IconName::File)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .on_click(move |_, window, cx| {
+                    open_link(file.clone(), &workspace, window, cx);
+                })
+        });
+
+        Some(
+            v_flex()
+                .id(("sent-files", entry_ix))
+                .mt_1()
+                .ml(rems(0.4))
+                .px_3p5()
+                .pb_1()
+                .gap_1p5()
+                .border_l_1()
+                .border_color(self.tool_card_border_color(cx))
+                .when_some(caption, |this, caption| {
+                    this.child(Label::new(caption).size(LabelSize::Small))
+                })
+                .child(h_flex().flex_wrap().gap_2().children(previews))
+                .children(links)
+                .into_any_element(),
+        )
     }
 
     fn render_subagent_tool_call(
@@ -15501,6 +15626,20 @@ pub(crate) fn open_link(
         return;
     };
 
+    // Media opens in the viewer: images and videos outside the project don't
+    // open in the editor, and videos don't open there at all.
+    let worktree_roots = workspace
+        .read(cx)
+        .project()
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .collect::<Vec<_>>();
+    if let Some(path) = media_viewer::local_media_path(&url, &worktree_roots) {
+        open_media(&workspace.downgrade(), vec![path], 0, window, cx);
+        return;
+    }
+
     let path_style = workspace.read(cx).path_style(cx);
     let path_url = url
         .strip_prefix('`')
@@ -16244,6 +16383,56 @@ mod tests {
                 .and_then(|item| item.project_path(cx))
                 .expect("file should be open");
             assert!(*active.path == *"src/main.rs");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_open_link_media_opens_media_viewer(cx: &mut gpui::TestAppContext) {
+        crate::test_support::init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({"src": {"main.rs": ""}}))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let workspace_weak = workspace.downgrade();
+
+        // The viewer checks the real file system, outside the project's.
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("render output.png");
+        std::fs::write(&image, b"").unwrap();
+        let image_url = Url::from_file_path(&image).unwrap().to_string();
+
+        for url in [image.to_string_lossy().into_owned(), image_url] {
+            multi_workspace.update_in(cx, |_, window, cx| {
+                open_link(url.clone().into(), &workspace_weak, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(
+                    workspace
+                        .active_modal::<media_viewer::MediaViewer>(cx)
+                        .is_some(),
+                    "{url} should open in the media viewer"
+                );
+                assert!(workspace.active_item(cx).is_none());
+                workspace.hide_modal(window, cx);
+            });
+        }
+
+        multi_workspace.update_in(cx, |_, window, cx| {
+            open_link("src/main.rs".into(), &workspace_weak, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .active_modal::<media_viewer::MediaViewer>(cx)
+                    .is_none()
+            );
+            assert!(workspace.active_item(cx).is_some());
         });
     }
 
