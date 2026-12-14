@@ -26,7 +26,7 @@ use git::{
     parse_git_remote_url,
     repository::{
         CommitData, CommitOptions, InitialGraphCommitData, LogOrder, LogSource, RepoPath,
-        ResetMode, SearchCommitArgs,
+        ResetMode, SearchCommitArgs, UpstreamTracking,
     },
     stash::StashEntry,
     status::{FileStatus, StatusCode, TrackedStatus},
@@ -2091,6 +2091,41 @@ struct DetailPanelCommitMessage {
     scroll_handle: ScrollHandle,
 }
 
+/// One chip in the ref labels: a decoration from git's `%D`, with the remotes
+/// whose branch of the same name is on the same commit folded into it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RefBadge {
+    /// The decoration as git printed it. The chip's menu, drag and head check
+    /// act on it.
+    decoration: SharedString,
+    /// Remotes whose same-named branch points at this commit too.
+    remotes: Vec<SharedString>,
+    /// A remote branch with no local branch of its name on this commit.
+    is_remote_only: bool,
+}
+
+impl RefBadge {
+    fn label(&self) -> SharedString {
+        let name = GitGraph::ref_display_name(&self.decoration);
+        if self.remotes.is_empty() {
+            return SharedString::from(name.to_string());
+        }
+        let mut label = name.to_string();
+        for remote in &self.remotes {
+            label.push_str(" / ");
+            label.push_str(remote);
+        }
+        label.into()
+    }
+
+    fn merged_remote_refs(&self) -> impl Iterator<Item = String> + '_ {
+        let name = GitGraph::ref_display_name(&self.decoration);
+        self.remotes
+            .iter()
+            .map(move |remote| format!("{remote}/{name}"))
+    }
+}
+
 pub struct GitGraph {
     focus_handle: FocusHandle,
     search_state: SearchState,
@@ -2152,6 +2187,10 @@ pub struct GitGraph {
     /// previous graph is still shown, see `reload_after_ref_change`.
     reload_pending: bool,
     nav_history: Option<ItemNavHistory>,
+    /// The repository's remotes as `git remote` lists them, so a remote
+    /// nothing was fetched from yet can still be pushed to.
+    remote_names: Vec<String>,
+    _remote_names_task: Option<Task<()>>,
 }
 
 impl GitGraph {
@@ -2487,6 +2526,8 @@ impl GitGraph {
             pending_select_sha: None,
             reload_pending: false,
             nav_history: None,
+            remote_names: Vec::new(),
+            _remote_names_task: None,
         };
 
         this.apply_saved_split_ratio(cx);
@@ -2494,7 +2535,26 @@ impl GitGraph {
         this.fetch_initial_graph_data(cx);
         this.refresh_operation_in_progress(cx);
         this.select_uncommitted_by_default(cx);
+        this.reload_remote_names(cx);
         this
+    }
+
+    fn reload_remote_names(&mut self, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            self.remote_names.clear();
+            return;
+        };
+        let remote_urls = repository.update(cx, |repository, _| repository.remote_urls());
+        self._remote_names_task = Some(cx.spawn(async move |this, cx| {
+            let Some(remote_urls) = remote_urls.await.log_err().and_then(|urls| urls.log_err())
+            else {
+                return;
+            };
+            let mut remote_names = remote_urls.into_keys().collect::<Vec<_>>();
+            remote_names.sort();
+            this.update(cx, |this, _| this.remote_names = remote_names)
+                .log_err();
+        }));
     }
 
     /// Like the column widths, the detail panel position is global and survives restarts, so the
@@ -2728,6 +2788,11 @@ impl GitGraph {
             self.refresh_operation_in_progress(cx);
             self.sync_uncommitted_row(cx);
             self.select_uncommitted_by_default(cx);
+        }
+        // Adding, renaming or removing a remote, and fetching one, all rewrite
+        // the remote-tracking branches.
+        if matches!(event, RepositoryEvent::BranchListChanged) {
+            self.reload_remote_names(cx);
         }
         match event {
             RepositoryEvent::GraphEvent((source, order), event)
@@ -3003,6 +3068,110 @@ impl GitGraph {
         decoration.strip_prefix("HEAD -> ").unwrap_or(decoration)
     }
 
+    /// The remotes a decoration can name: those `git remote` lists, plus any
+    /// the branch list has remote branches of, in case the former is not read yet.
+    fn known_remotes(&self, cx: &App) -> Vec<String> {
+        let branch_list_remotes = self
+            .get_repository(cx)
+            .map(|repository| {
+                repository
+                    .read(cx)
+                    .branch_list
+                    .iter()
+                    .filter_map(|branch| branch.remote_name())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.remote_names
+            .iter()
+            .cloned()
+            .chain(branch_list_remotes)
+            .collect::<IndexSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// A detached `HEAD` and a remote's `HEAD` (`origin/HEAD`) only repeat
+    /// another ref, so no chip is shown for them.
+    fn is_hidden_decoration(decoration: &str) -> bool {
+        decoration == "HEAD" || decoration.ends_with("/HEAD")
+    }
+
+    /// Turns a commit's decorations into the chips shown for it. A bare
+    /// `HEAD` (detached) and every `<remote>/HEAD` are dropped, since they
+    /// only repeat another ref, and a remote branch that sits on the same
+    /// commit as the local branch of its name is folded into that branch's
+    /// chip.
+    fn ref_badges(ref_names: &[SharedString], remotes: &[String]) -> Vec<RefBadge> {
+        // A remote name can contain a slash, so the longest matching remote wins.
+        let split_remote = |name: &str| -> Option<(String, String)> {
+            remotes
+                .iter()
+                .filter_map(|remote| {
+                    let branch = name.strip_prefix(remote.as_str())?.strip_prefix('/')?;
+                    (!branch.is_empty()).then(|| (remote.clone(), branch.to_string()))
+                })
+                .max_by_key(|(remote, _)| remote.len())
+        };
+
+        let mut local_branches = Vec::new();
+        let mut remote_branches = Vec::new();
+        for (position, decoration) in ref_names.iter().enumerate() {
+            if Self::is_hidden_decoration(decoration) {
+                continue;
+            }
+            if decoration.starts_with("tag: ") {
+                local_branches.push((position, decoration.clone(), None));
+                continue;
+            }
+            let is_checked_out = decoration.starts_with("HEAD -> ");
+            let name = Self::ref_display_name(decoration);
+            match split_remote(name).filter(|_| !is_checked_out) {
+                Some((remote, branch)) => {
+                    remote_branches.push((position, decoration.clone(), remote, branch))
+                }
+                None => local_branches.push((position, decoration.clone(), Some(name.to_string()))),
+            }
+        }
+
+        let mut badges: Vec<(usize, RefBadge)> = Vec::new();
+        let mut merged = vec![false; remote_branches.len()];
+        for (position, decoration, branch) in local_branches {
+            let mut remotes = Vec::new();
+            if let Some(branch) = branch {
+                for (index, (_, _, remote, remote_branch)) in remote_branches.iter().enumerate() {
+                    if !merged[index] && *remote_branch == branch {
+                        merged[index] = true;
+                        remotes.push(SharedString::from(remote.clone()));
+                    }
+                }
+            }
+            badges.push((
+                position,
+                RefBadge {
+                    decoration,
+                    remotes,
+                    is_remote_only: false,
+                },
+            ));
+        }
+        for (index, (position, decoration, _, _)) in remote_branches.into_iter().enumerate() {
+            if !merged[index] {
+                badges.push((
+                    position,
+                    RefBadge {
+                        decoration,
+                        remotes: Vec::new(),
+                        is_remote_only: true,
+                    },
+                ));
+            }
+        }
+        badges.sort_by_key(|(position, _)| *position);
+        badges.into_iter().map(|(_, badge)| badge).collect()
+    }
+
     /// Extracts a ref name (branch, remote ref, or tag) from a decoration in
     /// git's `%D` format, returning `None` for a detached `HEAD`.
     fn ref_name_from_decoration(decoration: &str) -> Option<SharedString> {
@@ -3021,7 +3190,7 @@ impl GitGraph {
     /// custom commands can be resolved against the clicked ref.
     fn render_ref_chip(
         &self,
-        name: SharedString,
+        badge: &RefBadge,
         accent_color: gpui::Hsla,
         is_head: bool,
         worktree: Option<&GraphWorktree>,
@@ -3029,16 +3198,24 @@ impl GitGraph {
         background: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let display_name = SharedString::from(Self::ref_display_name(&name).to_string());
-        let tooltip_text: SharedString = match worktree {
-            Some(worktree) => format!(
-                "{display_name}
-Checked out in worktree {}",
+        let name = badge.decoration.clone();
+        let is_remote_only = badge.is_remote_only;
+        let display_name = badge.label();
+        let mut tooltip_text = Self::ref_display_name(&name).to_string();
+        let merged_remote_refs = badge.merged_remote_refs().collect::<Vec<_>>();
+        if !merged_remote_refs.is_empty() {
+            tooltip_text.push_str(&format!(
+                "\nOn this commit too: {}",
+                merged_remote_refs.join(", ")
+            ));
+        }
+        if let Some(worktree) = worktree {
+            tooltip_text.push_str(&format!(
+                "\nChecked out in worktree {}",
                 worktree.path.display()
-            )
-            .into(),
-            None => display_name.clone(),
-        };
+            ));
+        }
+        let tooltip_text = SharedString::from(tooltip_text);
         let is_in_worktree = worktree.is_some();
         let chip_id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{name}"));
         let is_branch =
@@ -3067,6 +3244,11 @@ Checked out in worktree {}",
                             chip.icon(IconName::GitWorktree)
                                 .icon_color(Color::Custom(accent_color))
                                 .bg_color(background.blend(accent_color.opacity(0.08)))
+                                .border_color(accent_color.opacity(0.25))
+                        } else if is_remote_only {
+                            chip.icon(IconName::Server)
+                                .icon_color(Color::Muted)
+                                .bg_color(background)
                                 .border_color(accent_color.opacity(0.25))
                         } else {
                             chip.icon(IconName::GitBranch)
@@ -3140,14 +3322,14 @@ Checked out in worktree {}",
 
     fn render_ref_count_chip(
         &self,
-        hidden_refs: Vec<SharedString>,
+        hidden_refs: Vec<RefBadge>,
         accent_color: gpui::Hsla,
         commit_idx: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hidden_refs_text = hidden_refs
             .iter()
-            .map(|ref_name| format!("- {}", Self::ref_display_name(ref_name)))
+            .map(|badge| format!("- {}", badge.label()))
             .collect::<Vec<_>>()
             .join("\n");
         let chip_id = SharedString::from(format!("git-graph-ref-count-chip-{commit_idx}"));
@@ -4136,6 +4318,7 @@ Checked out in worktree {}",
                 changes.set_repository(Some(repo_id), cx);
             });
             self.invalidate_state(cx);
+            self.reload_remote_names(cx);
         }
     }
 
@@ -4446,12 +4629,33 @@ Checked out in worktree {}",
         let git_operations =
             self.git_operation_menu_entries(index, Self::ref_name_from_decoration(&name), cx);
         let ref_management = self.ref_management_menu_entries(&name, cx);
+        let merged_remote_management =
+            Self::ref_badges(&commit.data.ref_names, &self.known_remotes(cx))
+                .into_iter()
+                .find(|badge| badge.decoration == name)
+                .map(|badge| {
+                    badge
+                        .merged_remote_refs()
+                        .filter_map(|remote_ref| {
+                            let entries = self.ref_management_menu_entries(&remote_ref, cx)?;
+                            Some((remote_ref, entries))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
         let git_graph = cx.entity();
         let context_menu = ContextMenu::build(window, cx, move |menu, window, _| {
             menu.header(format!("Ref {name}"))
                 .map(|menu| match ref_management {
                     Some(add_entries) => add_entries(menu, window).separator(),
                     None => menu,
+                })
+                .map(|mut menu| {
+                    for (remote_ref, add_entries) in merged_remote_management {
+                        menu = add_entries(menu.header(format!("Ref {remote_ref}")), window)
+                            .separator();
+                    }
+                    menu
                 })
                 .map(|menu| match git_operations {
                     Some(add_entries) => add_entries(menu, window).separator(),
@@ -4470,7 +4674,7 @@ Checked out in worktree {}",
         &mut self,
         position: Point<Pixels>,
         index: usize,
-        hidden_refs: Vec<SharedString>,
+        hidden_refs: Vec<RefBadge>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4480,15 +4684,19 @@ Checked out in worktree {}",
 
         let ref_entries = hidden_refs
             .into_iter()
-            .map(|name| (self.ref_menu_entry(commit.data.sha, &name, cx), name))
+            .map(|badge| {
+                (
+                    self.ref_menu_entry(commit.data.sha, &badge.decoration, cx),
+                    badge.label(),
+                )
+            })
             .collect::<Vec<_>>();
 
         let git_graph = cx.entity();
         let context_menu = ContextMenu::build(window, cx, move |mut menu, _window, _| {
             menu = menu.header("Refs");
-            for (ref_entry, name) in ref_entries {
+            for (ref_entry, label) in ref_entries {
                 let git_graph = git_graph.clone();
-                let label = SharedString::from(Self::ref_display_name(&name).to_string());
                 menu = menu.submenu(label, move |submenu, window, _cx| {
                     ref_entry.clone().add_entries(submenu, &git_graph, window)
                 });
@@ -5123,11 +5331,21 @@ Checked out in worktree {}",
     /// disabled while that is not the repository this graph shows.
     fn render_remote_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let repository = self.get_repository(cx);
-        let (ahead, behind) = repository
+        let branch = repository
             .as_ref()
-            .and_then(|repository| repository.read(cx).branch.clone())
-            .and_then(|branch| branch.upstream?.tracking.status())
+            .and_then(|repository| repository.read(cx).branch.clone());
+        let (ahead, behind) = branch
+            .as_ref()
+            .and_then(|branch| branch.upstream.as_ref()?.tracking.status())
             .map_or((0, 0), |status| (status.ahead, status.behind));
+        // The git panel pushes such a branch with `--set-upstream`, the same
+        // condition it uses to pick that option.
+        let publishes = branch.as_ref().is_some_and(|branch| {
+            branch
+                .upstream
+                .as_ref()
+                .is_none_or(|upstream| matches!(upstream.tracking, UpstreamTracking::Gone))
+        });
 
         // `git::Fetch`, `git::Pull` and `git::Push` act on the active
         // repository, so the buttons hand this graph's repository to the git
@@ -5225,13 +5443,19 @@ Checked out in worktree {}",
             ))
             .child(remote_button(
                 "git-graph-push",
-                if ahead > 0 {
+                if publishes {
+                    "Publish".to_string()
+                } else if ahead > 0 {
                     format!("Push {ahead}")
                 } else {
                     "Push".to_string()
                 },
                 IconName::ArrowUp,
-                "Push",
+                if publishes {
+                    "Push the branch to a remote and track it there (git push --set-upstream)"
+                } else {
+                    "Push"
+                },
                 |panel, repository, window, cx| {
                     panel.push_repository(repository, false, false, window, cx)
                 },
@@ -7583,11 +7807,17 @@ Checked out in worktree {}",
     ) -> Option<CommitMenuEntries> {
         let repository = self.get_repository(cx)?;
         let snapshot = repository.read(cx).snapshot();
-        let remotes: Vec<String> = snapshot
-            .branch_list
+        let remotes: Vec<String> = self
+            .remote_names
             .iter()
-            .filter_map(|branch| branch.remote_name())
-            .map(str::to_string)
+            .cloned()
+            .chain(
+                snapshot
+                    .branch_list
+                    .iter()
+                    .filter_map(|branch| branch.remote_name())
+                    .map(str::to_string),
+            )
             .collect::<IndexSet<_>>()
             .into_iter()
             .collect();
@@ -7977,6 +8207,7 @@ Checked out in worktree {}",
             .branch
             .as_ref()
             .map(|branch| SharedString::from(branch.name().to_string()));
+        let ref_badges = Self::ref_badges(&ref_names, &self.known_remotes(cx));
 
         let accent_colors = cx.theme().accents();
         let accent_color = accent_colors
@@ -8111,18 +8342,23 @@ Checked out in worktree {}",
                 .child(header)
                 .when(!metadata_collapsed, |this| {
                     this.children(
-                        (!ref_names.is_empty() || !unmatched_worktrees.is_empty()).then(|| {
+                        (!ref_badges.is_empty() || !unmatched_worktrees.is_empty()).then(|| {
                             h_flex()
                                 .gap_1()
                                 .flex_wrap()
-                                .children(ref_names.iter().map(|name| {
-                                    let is_head =
-                                        Self::is_head_ref(name.as_ref(), &head_branch_name);
+                                .children(ref_badges.iter().map(|badge| {
+                                    let is_head = Self::is_head_ref(
+                                        badge.decoration.as_ref(),
+                                        &head_branch_name,
+                                    );
                                     self.render_ref_chip(
-                                        name.clone(),
+                                        badge,
                                         accent_color,
                                         is_head,
-                                        Self::worktree_for_ref(name, &commit_worktrees),
+                                        Self::worktree_for_ref(
+                                            &badge.decoration,
+                                            &commit_worktrees,
+                                        ),
                                         selected_idx,
                                         cx.theme().colors().editor_background,
                                         cx,
@@ -8609,7 +8845,7 @@ Checked out in worktree {}",
                     .data
                     .ref_names
                     .iter()
-                    .all(|name| head_refs.contains(name))
+                    .all(|name| head_refs.contains(name) || Self::is_hidden_decoration(name))
             })
         });
         let has_uncommitted_row = self.graph_data.has_uncommitted_row;
@@ -8674,7 +8910,10 @@ Checked out in worktree {}",
                         } else if head_row_without_badge == Some(absolute_row_idx) {
                             false
                         } else {
-                            !row.data.ref_names.is_empty()
+                            row.data
+                                .ref_names
+                                .iter()
+                                .any(|name| !Self::is_hidden_decoration(name))
                         };
                         if paint_ref_connectors
                             && (has_badge || worktree_commits.contains(&row.data.sha))
@@ -8973,6 +9212,7 @@ Checked out in worktree {}",
         }
 
         let (head_commit_row, head_refs) = self.moved_head_refs(cx);
+        let known_remotes = self.known_remotes(cx);
 
         let mut worktrees_by_commit = self.worktrees_by_commit(cx);
         let mut stashes_by_commit = self.stashes_by_commit(cx);
@@ -8998,7 +9238,8 @@ Checked out in worktree {}",
             } else {
                 commit.data.ref_names.clone()
             };
-            if ref_names.is_empty() && worktrees.is_empty() && stash.is_none() {
+            let ref_badges = Self::ref_badges(&ref_names, &known_remotes);
+            if ref_badges.is_empty() && worktrees.is_empty() && stash.is_none() {
                 continue;
             }
             // The uncommitted row has no commit of its own, so its badge acts on
@@ -9018,25 +9259,35 @@ Checked out in worktree {}",
             // cramming several truncated chips together. The highlighted badge
             // goes to the remote ref the checked-out branch tracks, which shows
             // where the branch stands against its remote; the branch itself is
-            // highlighted only when it tracks nothing.
-            let upstream_ref = ref_names
+            // highlighted when it tracks nothing or its upstream is folded into
+            // its chip, being on the same commit.
+            let upstream_ref = ref_badges
                 .iter()
-                .find(|name| head_upstream_name.as_ref() == Some(*name));
-            let head_ref = ref_names
+                .find(|badge| head_upstream_name.as_ref() == Some(&badge.decoration));
+            let head_ref = ref_badges
                 .iter()
-                .find(|name| Self::is_head_ref(name.as_ref(), &head_branch_name));
+                .find(|badge| Self::is_head_ref(badge.decoration.as_ref(), &head_branch_name));
             let primary_ref = match (upstream_ref, head_ref) {
                 (Some(upstream_ref), _) => Some((upstream_ref.clone(), true)),
-                (None, Some(head_ref)) => Some((head_ref.clone(), head_upstream_name.is_none())),
-                (None, None) => ref_names.first().map(|first| (first.clone(), false)),
+                (None, Some(head_ref)) => {
+                    let tracks_merged_upstream = head_ref.merged_remote_refs().any(|remote_ref| {
+                        head_upstream_name.as_ref().map(SharedString::as_ref)
+                            == Some(remote_ref.as_str())
+                    });
+                    Some((
+                        head_ref.clone(),
+                        head_upstream_name.is_none() || tracks_merged_upstream,
+                    ))
+                }
+                (None, None) => ref_badges.first().map(|first| (first.clone(), false)),
             };
 
             let primary_worktree = primary_ref
                 .as_ref()
-                .and_then(|(name, _)| Self::worktree_for_ref(name, &worktrees));
-            let primary_chip = primary_ref.as_ref().map(|(name, is_head)| {
+                .and_then(|(badge, _)| Self::worktree_for_ref(&badge.decoration, &worktrees));
+            let primary_chip = primary_ref.as_ref().map(|(badge, is_head)| {
                 self.render_ref_chip(
-                    name.clone(),
+                    badge,
                     accent_color,
                     *is_head,
                     primary_worktree,
@@ -9046,12 +9297,12 @@ Checked out in worktree {}",
                 )
             });
 
-            let hidden_refs = ref_names
+            let hidden_refs = ref_badges
                 .iter()
-                .filter(|name| {
+                .filter(|badge| {
                     primary_ref
                         .as_ref()
-                        .is_none_or(|(primary, _)| *name != primary)
+                        .is_none_or(|(primary, _)| *badge != primary)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -11058,6 +11309,61 @@ mod tests {
         verify_coverage(graph).context("coverage")?;
         verify_line_overlaps(graph).context("line overlaps")?;
         Ok(())
+    }
+
+    #[test]
+    fn ref_badges_fold_remotes_and_hide_head() {
+        let badges = |ref_names: &[&str], remotes: &[&str]| {
+            let ref_names = ref_names
+                .iter()
+                .map(|name| SharedString::from(name.to_string()))
+                .collect::<Vec<_>>();
+            let remotes = remotes
+                .iter()
+                .map(|remote| remote.to_string())
+                .collect::<Vec<_>>();
+            GitGraph::ref_badges(&ref_names, &remotes)
+                .into_iter()
+                .map(|badge| (badge.label().to_string(), badge.is_remote_only))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            badges(
+                &["HEAD -> master", "origin/master", "origin/HEAD"],
+                &["origin"]
+            ),
+            vec![("master / origin".to_string(), false)]
+        );
+        assert_eq!(
+            badges(
+                &["master", "upstream/master", "origin/master", "tag: v1.0"],
+                &["origin", "upstream"]
+            ),
+            vec![
+                ("master / upstream / origin".to_string(), false),
+                ("tag: v1.0".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            badges(&["origin/feature", "HEAD -> master"], &["origin"]),
+            vec![
+                ("origin/feature".to_string(), true),
+                ("master".to_string(), false),
+            ]
+        );
+        assert_eq!(badges(&["HEAD"], &["origin"]), Vec::new());
+        assert_eq!(
+            badges(&["feature/login", "origin/feature/login"], &["origin"]),
+            vec![("feature/login / origin".to_string(), false)]
+        );
+        assert_eq!(
+            badges(
+                &["HEAD -> main", "team/origin/main"],
+                &["origin", "team/origin"]
+            ),
+            vec![("main / team/origin".to_string(), false)]
+        );
     }
 
     #[test]

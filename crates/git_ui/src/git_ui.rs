@@ -25,8 +25,8 @@ use project::git_store::{
 use project_diff::ProjectDiff;
 use time::OffsetDateTime;
 use ui::{
-    ButtonLike, ContextMenu, ElevationIndex, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip,
-    prelude::*,
+    ButtonLike, Checkbox, ContextMenu, ElevationIndex, PopoverMenu, PopoverMenuHandle, TintColor,
+    Tooltip, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -611,6 +611,7 @@ struct CreateTagModal {
     kind: CreateRefKind,
     commit: Oid,
     at_head: bool,
+    switch_to_branch: bool,
     editor: Entity<Editor>,
     repo: Entity<Repository>,
     workspace: WeakEntity<Workspace>,
@@ -635,10 +636,24 @@ impl CreateTagModal {
             editor.set_placeholder_text(placeholder, window, cx);
             editor
         });
+        // `git switch -c <name> <commit>` refuses to carry local changes to a
+        // commit whose tree differs from HEAD's in the same files, so off HEAD
+        // with a dirty tree the branch is only created unless asked otherwise.
+        let switch_to_branch = {
+            let repo = repo.read(cx);
+            let commit_is_head = repo
+                .head_commit
+                .as_ref()
+                .is_some_and(|head| head.sha.as_ref() == commit.to_string());
+            let summary = repo.status_summary();
+            let has_tracked_changes = summary.count > summary.untracked;
+            commit_is_head || !has_tracked_changes
+        };
         Self {
             kind,
             commit,
             at_head,
+            switch_to_branch,
             editor,
             repo,
             workspace,
@@ -666,6 +681,7 @@ impl CreateTagModal {
         }
 
         let kind = self.kind;
+        let switch_to_branch = self.switch_to_branch;
         let repo = self.repo.clone();
         let commit = self.commit.to_string();
         let workspace = self.workspace.clone();
@@ -677,9 +693,16 @@ impl CreateTagModal {
                 ),
                 "Failed to create tag",
             ),
-            CreateRefKind::Branch => (
+            CreateRefKind::Branch if switch_to_branch => (
                 format!(
                     "Created and switched to branch \"{ref_name}\" at {}",
+                    self.tag_target_commit_label()
+                ),
+                "Failed to create branch",
+            ),
+            CreateRefKind::Branch => (
+                format!(
+                    "Created branch \"{ref_name}\" at {}",
                     self.tag_target_commit_label()
                 ),
                 "Failed to create branch",
@@ -688,7 +711,10 @@ impl CreateTagModal {
         cx.spawn(async move |_, cx| {
             repo.update(cx, |repo, _| match kind {
                 CreateRefKind::Tag => repo.create_tag(ref_name, commit),
-                CreateRefKind::Branch => repo.create_branch(ref_name, Some(commit)),
+                CreateRefKind::Branch if switch_to_branch => {
+                    repo.create_branch(ref_name, Some(commit))
+                }
+                CreateRefKind::Branch => repo.create_branch_without_switching(ref_name, commit),
             })
             .await??;
 
@@ -740,6 +766,19 @@ impl Render for CreateTagModal {
                     .child(Headline::new(title).size(HeadlineSize::XSmall)),
             )
             .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
+            .when(self.kind == CreateRefKind::Branch, |this| {
+                this.child(
+                    div().px_3().pb_3().child(
+                        Checkbox::new("create-branch-switch", self.switch_to_branch.into())
+                            .label("Switch to it")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
+                                this.switch_to_branch = state.selected();
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
     }
 }
 

@@ -9782,6 +9782,14 @@ impl Repository {
         self.create_ref(format!("refs/tags/{tag_name}"), commit)
     }
 
+    pub fn create_branch_without_switching(
+        &mut self,
+        branch_name: String,
+        commit: String,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.create_ref(format!("refs/heads/{branch_name}"), commit)
+    }
+
     fn edit_ref(
         &mut self,
         ref_name: String,
