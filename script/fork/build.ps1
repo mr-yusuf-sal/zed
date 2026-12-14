@@ -117,6 +117,12 @@ $env:CARGO_PROFILE_RELEASE_DEBUG = "false"
 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
 $env:CARGO_PROFILE_RELEASE_INCREMENTAL = "true"
 
+# windows_resources picks the exe's icon and its "Zed"/"Zed Dev" product name from
+# RELEASE_CHANNEL at compile time, and defaults to dev without it. The runtime channel
+# (data and config dirs, database, settings) comes from crates/zed/RELEASE_CHANNEL or
+# ZED_RELEASE_CHANNEL, not from this variable, so setting it moves nothing else.
+$env:RELEASE_CHANNEL = "stable"
+
 Push-Location $Repo
 try {
     cargo build --release -p zed

@@ -3092,6 +3092,44 @@ impl GitGraph {
             .collect()
     }
 
+    /// The chip the refs column shows for a row, with whether it is
+    /// highlighted; every other ref on the row goes behind the "+N" counter.
+    /// The checked-out branch wins. Without it, the remote ref it tracks is
+    /// shown highlighted, since that is where the branch stands against its
+    /// remote, then a local branch, a remote branch and a tag, in that order.
+    fn primary_ref_badge(
+        badges: &[RefBadge],
+        head_branch_name: &Option<SharedString>,
+        head_upstream_name: &Option<SharedString>,
+    ) -> Option<(usize, bool)> {
+        if let Some(index) = badges
+            .iter()
+            .position(|badge| Self::is_head_ref(badge.decoration.as_ref(), head_branch_name))
+        {
+            return Some((index, true));
+        }
+        if let Some(index) = badges
+            .iter()
+            .position(|badge| head_upstream_name.as_ref() == Some(&badge.decoration))
+        {
+            return Some((index, true));
+        }
+        let rank = |badge: &RefBadge| {
+            if badge.decoration.starts_with("tag: ") {
+                2
+            } else if badge.is_remote_only {
+                1
+            } else {
+                0
+            }
+        };
+        badges
+            .iter()
+            .enumerate()
+            .min_by_key(|(index, badge)| (rank(badge), *index))
+            .map(|(index, _)| (index, false))
+    }
+
     /// A detached `HEAD` and a remote's `HEAD` (`origin/HEAD`) only repeat
     /// another ref, so no chip is shown for them.
     fn is_hidden_decoration(decoration: &str) -> bool {
@@ -3323,6 +3361,7 @@ impl GitGraph {
     fn render_ref_count_chip(
         &self,
         hidden_refs: Vec<RefBadge>,
+        hidden_worktrees: Vec<GraphWorktree>,
         accent_color: gpui::Hsla,
         commit_idx: usize,
         cx: &mut Context<Self>,
@@ -3330,16 +3369,22 @@ impl GitGraph {
         let hidden_refs_text = hidden_refs
             .iter()
             .map(|badge| format!("- {}", badge.label()))
+            .chain(
+                hidden_worktrees
+                    .iter()
+                    .map(|worktree| format!("- Worktree {}", worktree.name)),
+            )
             .collect::<Vec<_>>()
             .join("\n");
         let chip_id = SharedString::from(format!("git-graph-ref-count-chip-{commit_idx}"));
+        let hidden_count = hidden_refs.len() + hidden_worktrees.len();
 
         div()
             .id(chip_id)
             .flex_none()
             .cursor_pointer()
             .child(
-                Chip::new(format!("+{}", hidden_refs.len()))
+                Chip::new(format!("+{hidden_count}"))
                     .label_size(LabelSize::Small)
                     .label_color(Color::Muted)
                     .border_color(accent_color.opacity(0.25)),
@@ -3354,6 +3399,7 @@ impl GitGraph {
                         event.position,
                         commit_idx,
                         hidden_refs.clone(),
+                        hidden_worktrees.clone(),
                         window,
                         cx,
                     );
@@ -4675,6 +4721,7 @@ impl GitGraph {
         position: Point<Pixels>,
         index: usize,
         hidden_refs: Vec<RefBadge>,
+        hidden_worktrees: Vec<GraphWorktree>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4694,11 +4741,22 @@ impl GitGraph {
 
         let git_graph = cx.entity();
         let context_menu = ContextMenu::build(window, cx, move |mut menu, _window, _| {
-            menu = menu.header("Refs");
+            if !ref_entries.is_empty() {
+                menu = menu.header("Refs");
+            }
             for (ref_entry, label) in ref_entries {
                 let git_graph = git_graph.clone();
                 menu = menu.submenu(label, move |submenu, window, _cx| {
                     ref_entry.clone().add_entries(submenu, &git_graph, window)
+                });
+            }
+            if !hidden_worktrees.is_empty() {
+                menu = menu.header("Worktrees");
+            }
+            for worktree in hidden_worktrees {
+                let git_graph = git_graph.clone();
+                menu = menu.submenu(worktree.name.clone(), move |submenu, window, _cx| {
+                    Self::add_worktree_entries(submenu, worktree.clone(), &git_graph, window)
                 });
             }
             menu
@@ -9254,33 +9312,12 @@ impl GitGraph {
             let top = visible_row_idx as f32 * row_height - vertical_scroll_offset;
             let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
 
-            // When a commit carries multiple refs we only render a single badge
-            // plus a "+N" counter, so the gutter stays legible instead of
-            // cramming several truncated chips together. The highlighted badge
-            // goes to the remote ref the checked-out branch tracks, which shows
-            // where the branch stands against its remote; the branch itself is
-            // highlighted when it tracks nothing or its upstream is folded into
-            // its chip, being on the same commit.
-            let upstream_ref = ref_badges
-                .iter()
-                .find(|badge| head_upstream_name.as_ref() == Some(&badge.decoration));
-            let head_ref = ref_badges
-                .iter()
-                .find(|badge| Self::is_head_ref(badge.decoration.as_ref(), &head_branch_name));
-            let primary_ref = match (upstream_ref, head_ref) {
-                (Some(upstream_ref), _) => Some((upstream_ref.clone(), true)),
-                (None, Some(head_ref)) => {
-                    let tracks_merged_upstream = head_ref.merged_remote_refs().any(|remote_ref| {
-                        head_upstream_name.as_ref().map(SharedString::as_ref)
-                            == Some(remote_ref.as_str())
-                    });
-                    Some((
-                        head_ref.clone(),
-                        head_upstream_name.is_none() || tracks_merged_upstream,
-                    ))
-                }
-                (None, None) => ref_badges.first().map(|first| (first.clone(), false)),
-            };
+            // A row shows a single chip plus a "+N" counter for its other refs
+            // and worktrees, so the chip keeps the column's width instead of
+            // sharing it with others and being truncated to nothing.
+            let primary_ref =
+                Self::primary_ref_badge(&ref_badges, &head_branch_name, &head_upstream_name)
+                    .and_then(|(index, is_head)| Some((ref_badges.get(index)?.clone(), is_head)));
 
             let primary_worktree = primary_ref
                 .as_ref()
@@ -9306,22 +9343,36 @@ impl GitGraph {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let count_chip = (!hidden_refs.is_empty()).then(|| {
-                self.render_ref_count_chip(hidden_refs, accent_color, chip_commit_idx, cx)
-            });
-
             let primary_worktree_path = primary_worktree.map(|worktree| worktree.path.clone());
             let other_worktrees = worktrees
                 .into_iter()
                 .filter(|worktree| primary_worktree_path.as_ref() != Some(&worktree.path))
                 .collect::<Vec<_>>();
-            let worktree_chip = self.render_worktree_chip(
-                other_worktrees,
-                accent_color,
-                background,
-                absolute_idx,
-                cx,
-            );
+            // Without a ref, the worktrees are the row's chip; with one, they
+            // are counted behind "+N" like the other refs.
+            let (worktree_chip, hidden_worktrees) = if primary_chip.is_some() {
+                (None, other_worktrees)
+            } else {
+                (
+                    self.render_worktree_chip(
+                        other_worktrees,
+                        accent_color,
+                        background,
+                        absolute_idx,
+                        cx,
+                    ),
+                    Vec::new(),
+                )
+            };
+            let count_chip = (!hidden_refs.is_empty() || !hidden_worktrees.is_empty()).then(|| {
+                self.render_ref_count_chip(
+                    hidden_refs,
+                    hidden_worktrees,
+                    accent_color,
+                    chip_commit_idx,
+                    cx,
+                )
+            });
             let stash_chip = stash.map(|stash| {
                 self.render_stash_chip(stash, accent_color, background, absolute_idx, cx)
             });
@@ -11309,6 +11360,51 @@ mod tests {
         verify_coverage(graph).context("coverage")?;
         verify_line_overlaps(graph).context("line overlaps")?;
         Ok(())
+    }
+
+    #[test]
+    fn primary_ref_badge_prefers_the_checked_out_branch() {
+        let badge = |decoration: &str, is_remote_only: bool| RefBadge {
+            decoration: SharedString::from(decoration.to_string()),
+            remotes: Vec::new(),
+            is_remote_only,
+        };
+        let head = Some(SharedString::from("main"));
+        let upstream = Some(SharedString::from("origin/main"));
+
+        let badges = vec![
+            badge("agent-branch", false),
+            badge("origin/main", true),
+            badge("HEAD -> main", false),
+        ];
+        assert_eq!(
+            GitGraph::primary_ref_badge(&badges, &head, &upstream),
+            Some((2, true))
+        );
+
+        let badges = vec![badge("feature", false), badge("origin/main", true)];
+        assert_eq!(
+            GitGraph::primary_ref_badge(&badges, &head, &upstream),
+            Some((1, true))
+        );
+
+        let badges = vec![
+            badge("tag: v1.0", false),
+            badge("origin/feature", true),
+            badge("feature", false),
+        ];
+        assert_eq!(
+            GitGraph::primary_ref_badge(&badges, &head, &upstream),
+            Some((2, false))
+        );
+
+        let badges = vec![badge("tag: v1.0", false), badge("origin/feature", true)];
+        assert_eq!(
+            GitGraph::primary_ref_badge(&badges, &head, &upstream),
+            Some((1, false))
+        );
+
+        assert_eq!(GitGraph::primary_ref_badge(&[], &head, &upstream), None);
     }
 
     #[test]
