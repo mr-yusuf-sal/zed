@@ -1,0 +1,102 @@
+# The fork's own workflow (mr-yusuf-sal/zed): every push to `custom` builds zed.exe through
+# script/fork/build.ps1 and publishes it as the release `custom-<sha>`, which
+# `script\fork\build.ps1 -Download` installs on a machine without Rust. Upstream's workflows
+# are disabled on the fork with `gh workflow disable`, not edited, so this branch keeps
+# rebasing cleanly onto upstream's stable tags.
+name: Fork release
+
+on:
+  push:
+    branches:
+      - custom
+  workflow_dispatch:
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: github.repository == 'mr-yusuf-sal/zed'
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      # Overrides the script's CARGO_PROFILE_RELEASE_INCREMENTAL: a fresh runner never reuses
+      # incremental data, and it would double the target dir the cache has to carry.
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The checkout lives on D:; when C: has more room, target\ is put there instead.
+      - name: Pick the drive for target
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB)}}
+          $c = (Get-PSDrive C).Free
+          $here = (Get-PSDrive (Get-Location).Drive.Name).Free
+          if ((Get-Location).Drive.Name -ne 'C' -and $c -gt $here + 20GB) {
+            New-Item -ItemType Directory C:\zed-target -Force | Out-Null
+            New-Item -ItemType Junction -Path target -Target C:\zed-target | Out-Null
+            Write-Host "target\ -> C:\zed-target"
+          }
+
+      - name: Install the Rust toolchain
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+          rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-release
+          cache-on-failure: true
+
+      - name: Build
+        shell: pwsh
+        run: ./script/fork/build.ps1 -SweepMaxSizeGB 0
+
+      - name: Publish the release
+        shell: pwsh
+        run: |
+          $sha = "${{ github.sha }}"
+          $tag = "custom-$sha"
+          $version = (Select-String -Path crates/zed/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $title = "v$version fork ($($sha.Substring(0, 10)))"
+          $notes = git log -1 --format=%s $sha
+
+          $staging = Join-Path $env:RUNNER_TEMP "zed-fork-release"
+          New-Item -ItemType Directory $staging -Force | Out-Null
+          $zip = Join-Path $staging "zed-windows-x86_64.zip"
+          # Only zed.exe: the install replaces Zed.exe inside an official install, which already
+          # has conpty.dll, OpenConsole.exe and the cli next to it.
+          tar.exe -a -c -f $zip -C target/release zed.exe
+          if ($LASTEXITCODE -ne 0) { throw "zipping zed.exe failed" }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip --clobber
+          } else {
+            gh release create $tag $zip --target $sha --title $title --notes $notes --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "publishing $tag failed" }
+
+          $old = gh release list --limit 100 --json tagName,createdAt | ConvertFrom-Json |
+            Where-Object { $_.tagName -like "custom-*" } |
+            Sort-Object { [datetime]$_.createdAt } -Descending |
+            Select-Object -Skip 5
+          foreach ($release in $old) {
+            gh release delete $release.tagName --cleanup-tag --yes
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Could not delete the old release $($release.tagName)" }
+          }
+          exit 0
+
+      - name: Disk space
+        if: always()
+        shell: pwsh
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB)}}

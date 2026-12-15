@@ -16,6 +16,10 @@
     The fork has no updater of its own: the official one is removed from the code, so
     nothing replaces the installed exe except running this script again.
 
+    -Download skips the build: it installs, the same way as -Install, the newest custom-*
+    release, which .github/workflows/fork-release.yml publishes for every push to custom.
+    It needs no Rust, only this script folder and an official Zed install.
+
     -Sweep deletes build output nothing has used for -SweepDays days (default 7): the copies
     left behind by every rebase, toolchain update and profile or feature change, which cargo
     never removes on its own. Needs cargo-sweep (cargo install cargo-sweep).
@@ -31,6 +35,7 @@
     .\build.ps1 -Install            # build the current branch and install it
     .\build.ps1 -Update -Install    # move to the latest stable tag, build, install
     .\build.ps1 -Update -Install -Sweep   # also drop what the old base left in target\
+    .\build.ps1 -Download           # install the newest published build, no compiling
 #>
 [CmdletBinding()]
 param(
@@ -39,6 +44,8 @@ param(
     [string]$InstallDir = "$env:LOCALAPPDATA\Programs\Zed",
     [switch]$Update,
     [switch]$Install,
+    [switch]$Download,
+    [string]$GitHubRepo = "mr-yusuf-sal/zed",
     [switch]$Sweep,
     [int]$SweepDays = 7,
     [int]$SweepMaxSizeGB = 50
@@ -77,6 +84,71 @@ function Remove-StaleIncremental([int]$Days, [long]$BudgetBytes = [long]::MaxVal
         Remove-Item $d.Dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
         $total -= $d.Size
     }
+}
+
+# Keeps the official exe once as Zed.official.exe, swaps $Built in as Zed.exe and restarts Zed.
+function Install-Fork([string]$Built) {
+    $target = Join-Path $InstallDir "Zed.exe"
+    $official = Join-Path $InstallDir "Zed.official.exe"
+    $previous = Join-Path $InstallDir "Zed.previous.exe"
+    if (-not (Test-Path $target)) { throw "Official Zed install not found at $InstallDir" }
+
+    if (-not (Test-Path $official)) {
+        Copy-Item $target $official -ErrorAction Stop
+        Write-Host "Kept the official exe as $official"
+    }
+    # Windows lets a running exe be renamed but not overwritten, so the running one is moved
+    # aside instead of stopping every process that runs it.
+    if (Test-Path $previous) {
+        Remove-Item $previous -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $previous) {
+        $previous = Join-Path $InstallDir "Zed.previous-$(Get-Date -Format yyyyMMddHHmmss).exe"
+    }
+    Move-Item $target $previous -ErrorAction Stop
+    Copy-Item $Built $target -ErrorAction Stop
+    Write-Host "Installed the fork to $target"
+
+    # Agent hosts and terminal hosts keep running from the exe moved aside above, and the
+    # new Zed reconnects to them. Zed always comes back elevated: agent hosts are separate for
+    # elevated and unelevated Zed, and the fork is run elevated, so those of an unelevated Zed
+    # the install stopped are not picked up.
+    . (Join-Path $PSScriptRoot "zed-processes.ps1")
+    Get-ZedUi | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    for ($i = 0; $i -lt 30 -and (Get-ZedUi); $i++) { Start-Sleep -Milliseconds 500 }
+    & (Join-Path $PSScriptRoot "start-zed.ps1") $target -Elevated
+}
+
+# Downloads the newest custom-* release and returns the path of its zed.exe. The repo is
+# public, so the API needs no token (60 requests an hour per IP).
+function Get-ForkRelease {
+    $release = Invoke-RestMethod "https://api.github.com/repos/$GitHubRepo/releases?per_page=30" -ErrorAction Stop |
+        Write-Output |
+        Where-Object { $_.tag_name -like "custom-*" -and -not $_.draft } |
+        Sort-Object { [datetime]$_.created_at } -Descending |
+        Select-Object -First 1
+    if (-not $release) { throw "No custom-* release found on $GitHubRepo" }
+    $asset = $release.assets | Where-Object { $_.name -eq "zed-windows-x86_64.zip" } | Select-Object -First 1
+    if (-not $asset) { throw "$($release.tag_name) has no zed-windows-x86_64.zip" }
+
+    $staging = Join-Path $env:TEMP "zed-fork-download"
+    Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory $staging -ErrorAction Stop | Out-Null
+    $zip = Join-Path $staging $asset.name
+    Write-Host "Downloading $($release.name) ($($release.tag_name), $([math]::Round($asset.size / 1MB)) MB)..."
+    # The progress bar slows Invoke-WebRequest down several times over.
+    $ProgressPreference = "SilentlyContinue"
+    Invoke-WebRequest $asset.browser_download_url -OutFile $zip -ErrorAction Stop
+    Expand-Archive $zip -DestinationPath $staging -ErrorAction Stop
+    $exe = Join-Path $staging "zed.exe"
+    if (-not (Test-Path $exe)) { throw "$($asset.name) has no zed.exe" }
+    $exe
+}
+
+if ($Download) {
+    if ($Update -or $Sweep) { throw "-Download installs a published build; it does not combine with -Update or -Sweep." }
+    Install-Fork (Get-ForkRelease)
+    return
 }
 
 if (-not (Test-Path $Repo)) {
@@ -132,7 +204,10 @@ try {
 }
 
 $built = Join-Path $Repo "target\release\zed.exe"
-Write-Host "Built: $built ($(git -C $Repo describe --tags HEAD))"
+# A CI checkout is shallow and has no tags to describe HEAD with.
+$described = git -C $Repo describe --tags HEAD 2>$null
+if ($LASTEXITCODE -ne 0) { $described = git -C $Repo rev-parse --short HEAD }
+Write-Host "Built: $built ($described)"
 
 if ($Sweep) {
     # cargo-sweep goes by the last access time of each .fingerprint entry. --time rather than
@@ -160,33 +235,5 @@ if ($SweepMaxSizeGB -gt 0) {
 # Last: stopping Zed can take this script down with it when it runs in Zed's
 # terminal, which kills its processes on close.
 if ($Install) {
-    $target = Join-Path $InstallDir "Zed.exe"
-    $official = Join-Path $InstallDir "Zed.official.exe"
-    $previous = Join-Path $InstallDir "Zed.previous.exe"
-    if (-not (Test-Path $target)) { throw "Official Zed install not found at $InstallDir" }
-
-    if (-not (Test-Path $official)) {
-        Copy-Item $target $official -ErrorAction Stop
-        Write-Host "Kept the official exe as $official"
-    }
-    # Windows lets a running exe be renamed but not overwritten, so the running one is moved
-    # aside instead of stopping every process that runs it.
-    if (Test-Path $previous) {
-        Remove-Item $previous -Force -ErrorAction SilentlyContinue
-    }
-    if (Test-Path $previous) {
-        $previous = Join-Path $InstallDir "Zed.previous-$(Get-Date -Format yyyyMMddHHmmss).exe"
-    }
-    Move-Item $target $previous -ErrorAction Stop
-    Copy-Item $built $target -ErrorAction Stop
-    Write-Host "Installed the fork to $target"
-
-    # Agent hosts and terminal hosts keep running from the exe moved aside above, and the
-    # new Zed reconnects to them. Zed always comes back elevated: agent hosts are separate for
-    # elevated and unelevated Zed, and the fork is run elevated, so those of an unelevated Zed
-    # the install stopped are not picked up.
-    . (Join-Path $PSScriptRoot "zed-processes.ps1")
-    Get-ZedUi | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    for ($i = 0; $i -lt 30 -and (Get-ZedUi); $i++) { Start-Sleep -Milliseconds 500 }
-    & (Join-Path $PSScriptRoot "start-zed.ps1") $target -Elevated
+    Install-Fork $built
 }
