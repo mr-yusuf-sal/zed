@@ -3029,62 +3029,6 @@ impl GitGraph {
         })
     }
 
-    /// The row of the commit HEAD is on and the checked-out branch's refs there,
-    /// when the uncommitted row is shown. The uncommitted changes are made on that
-    /// branch, so its checked chip is shown on the uncommitted row too.
-    fn moved_head_refs(&self, cx: &App) -> (Option<usize>, Vec<SharedString>) {
-        let Some(repository) = self.get_repository(cx) else {
-            return (None, Vec::new());
-        };
-        let repository = repository.read(cx);
-        let head_branch_name = repository
-            .branch
-            .as_ref()
-            .map(|branch| SharedString::from(branch.name().to_string()));
-        let head_commit_row = self
-            .graph_data
-            .uncommitted_parent
-            .filter(|_| self.graph_data.has_uncommitted_row)
-            .and_then(|head| {
-                let data = repository.get_graph_data(self.log_source.clone(), self.log_order)?;
-                let index = data.commit_oid_to_index.get(&head)?;
-                Some(index + self.graph_data.repository_offset())
-            });
-        let head_refs = head_commit_row
-            .and_then(|row| self.graph_data.commits.get(row))
-            .map(|commit| {
-                commit
-                    .data
-                    .ref_names
-                    .iter()
-                    .filter(|name| Self::is_head_ref(name.as_ref(), &head_branch_name))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        (head_commit_row, head_refs)
-    }
-
-    /// The decorations a refs-column row shows, and whether the checked-out
-    /// branch's chip there carries the check. With uncommitted changes the
-    /// uncommitted row shows the checked-out branch with the check, and HEAD's
-    /// commit keeps that branch's chip, grouped with its remotes, without it.
-    fn row_decorations<'a>(
-        row_ref_names: &'a [SharedString],
-        is_uncommitted_row: bool,
-        is_head_commit_row: bool,
-        head_refs: &'a [SharedString],
-    ) -> (&'a [SharedString], bool) {
-        if is_uncommitted_row {
-            (head_refs, true)
-        } else {
-            (
-                row_ref_names,
-                !(is_head_commit_row && !head_refs.is_empty()),
-            )
-        }
-    }
-
     /// A decoration as the graph shows it: the checked-out branch without git's
     /// `HEAD -> ` prefix.
     fn ref_display_name(decoration: &str) -> &str {
@@ -8930,9 +8874,6 @@ impl GitGraph {
             self.focus_handle.is_focused(window) || table_state.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
         let paint_ref_connectors = self.is_refs_column_visible();
-        let (_, head_refs) = self.moved_head_refs(cx);
-        let uncommitted_row_has_badge = !head_refs.is_empty();
-        let has_uncommitted_row = self.graph_data.has_uncommitted_row;
 
         gpui::canvas(
             move |_bounds, _window, _cx| {},
@@ -8989,14 +8930,11 @@ impl GitGraph {
 
                         let commit_x = lane_center_x(bounds, row.lane as f32);
 
-                        let has_badge = if has_uncommitted_row && absolute_row_idx == 0 {
-                            uncommitted_row_has_badge
-                        } else {
-                            row.data
-                                .ref_names
-                                .iter()
-                                .any(|name| !Self::is_hidden_decoration(name))
-                        };
+                        let has_badge = row
+                            .data
+                            .ref_names
+                            .iter()
+                            .any(|name| !Self::is_hidden_decoration(name));
                         if paint_ref_connectors
                             && (has_badge || worktree_commits.contains(&row.data.sha))
                         {
@@ -9293,7 +9231,6 @@ impl GitGraph {
             );
         }
 
-        let (head_commit_row, head_refs) = self.moved_head_refs(cx);
         let known_remotes = self.known_remotes(cx);
 
         let mut worktrees_by_commit = self.worktrees_by_commit(cx);
@@ -9306,24 +9243,12 @@ impl GitGraph {
                 .remove(&commit.data.sha)
                 .unwrap_or_default();
             let stash = stashes_by_commit.remove(&commit.data.sha);
-            let is_uncommitted = self.is_uncommitted_row(absolute_idx);
-            let (ref_names, shows_check) = Self::row_decorations(
-                &commit.data.ref_names,
-                is_uncommitted,
-                head_commit_row == Some(absolute_idx),
-                &head_refs,
-            );
-            let ref_badges = Self::ref_badges(ref_names, &known_remotes);
+            // The uncommitted row has no refs of its own: the checked-out branch
+            // stays on the commit it points at, grouped with its remotes there.
+            let ref_badges = Self::ref_badges(&commit.data.ref_names, &known_remotes);
             if ref_badges.is_empty() && worktrees.is_empty() && stash.is_none() {
                 continue;
             }
-            // The uncommitted row has no commit of its own, so its chip acts on
-            // the commit HEAD is on.
-            let chip_commit_idx = if is_uncommitted {
-                head_commit_row.unwrap_or(absolute_idx)
-            } else {
-                absolute_idx
-            };
             let visible_row_idx = absolute_idx - first_visible_row;
             let top = visible_row_idx as f32 * row_height - vertical_scroll_offset;
             let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
@@ -9333,9 +9258,7 @@ impl GitGraph {
             // sharing it with others and being truncated to nothing.
             let primary_ref =
                 Self::primary_ref_badge(&ref_badges, &head_branch_name, &head_upstream_name)
-                    .and_then(|(index, is_head)| {
-                        Some((ref_badges.get(index)?.clone(), is_head && shows_check))
-                    });
+                    .and_then(|(index, is_head)| Some((ref_badges.get(index)?.clone(), is_head)));
 
             let primary_worktree = primary_ref
                 .as_ref()
@@ -9346,7 +9269,7 @@ impl GitGraph {
                     accent_color,
                     *is_head,
                     primary_worktree,
-                    chip_commit_idx,
+                    absolute_idx,
                     background,
                     cx,
                 )
@@ -9387,7 +9310,7 @@ impl GitGraph {
                     hidden_refs,
                     hidden_worktrees,
                     accent_color,
-                    chip_commit_idx,
+                    absolute_idx,
                     cx,
                 )
             });
@@ -11563,88 +11486,42 @@ mod tests {
     }
 
     #[test]
-    fn the_uncommitted_row_takes_the_check_and_head_keeps_the_grouped_chip() {
-        let head_oid = Oid::from_bytes(&[1; 20]).expect("20 bytes make an oid");
-        let older_oid = Oid::from_bytes(&[2; 20]).expect("20 bytes make an oid");
-        let head = Some(SharedString::from("master"));
+    fn the_uncommitted_row_leaves_the_branch_chip_on_its_commit() {
+        let head = Oid::from_bytes(&[1; 20]).expect("20 bytes make an oid");
+        let mut graph_data = GraphData::new(8);
+        graph_data.uncommitted_parent = Some(head);
+        graph_data.add_commits(&[Arc::new(InitialGraphCommitData {
+            sha: head,
+            parents: smallvec![],
+            ref_names: vec!["HEAD -> master".into(), "origin/master".into()],
+        })]);
+
+        assert!(graph_data.has_uncommitted_row);
+        let head_branch = Some(SharedString::from("master"));
         let upstream = Some(SharedString::from("origin/master"));
-        let remotes = ["origin".to_string()];
-        let commits = [
-            Arc::new(InitialGraphCommitData {
-                sha: head_oid,
-                parents: smallvec![older_oid],
-                ref_names: vec!["HEAD -> master".into(), "origin/master".into()],
-            }),
-            Arc::new(InitialGraphCommitData {
-                sha: older_oid,
-                parents: smallvec![],
-                ref_names: vec!["origin/feature".into()],
-            }),
-        ];
-
-        // Each row's main chip: (label, remotes, is remote-only, has the check).
-        let row_chips = |uncommitted: bool| {
-            let mut graph_data = GraphData::new(8);
-            graph_data.uncommitted_parent = uncommitted.then_some(head_oid);
-            graph_data.add_commits(&commits);
-            let head_commit_row = if uncommitted { 1 } else { 0 };
-            let head_refs = if uncommitted {
-                graph_data
-                    .commits
-                    .get(head_commit_row)
-                    .map(|row| {
-                        row.data
-                            .ref_names
-                            .iter()
-                            .filter(|name| GitGraph::is_head_ref(name, &head))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            graph_data
-                .commits
-                .iter()
-                .enumerate()
-                .map(|(row_index, row)| {
-                    let (ref_names, shows_check) = GitGraph::row_decorations(
-                        &row.data.ref_names,
-                        uncommitted && row_index == 0,
-                        row_index == head_commit_row,
-                        &head_refs,
-                    );
-                    let badges = GitGraph::ref_badges(ref_names, &remotes);
-                    let (index, is_head) = GitGraph::primary_ref_badge(&badges, &head, &upstream)?;
-                    let badge = badges.get(index)?;
-                    Some((
-                        badge.label().to_string(),
-                        badge.remotes.clone(),
-                        badge.is_remote_only,
-                        is_head && shows_check,
-                    ))
-                })
-                .collect::<Vec<_>>()
-        };
-        let origin = vec![SharedString::from("origin")];
-
+        // Each row's main chip: (label, remotes, has the check).
+        let chips = graph_data
+            .commits
+            .iter()
+            .map(|row| {
+                let badges = GitGraph::ref_badges(&row.data.ref_names, &["origin".to_string()]);
+                let (index, is_head) =
+                    GitGraph::primary_ref_badge(&badges, &head_branch, &upstream)?;
+                let badge = badges.get(index)?;
+                Some((badge.label().to_string(), badge.remotes.clone(), is_head))
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            row_chips(true),
+            chips,
             vec![
-                Some(("master".to_string(), Vec::new(), false, true)),
-                Some(("master".to_string(), origin.clone(), false, false)),
-                Some(("origin/feature".to_string(), Vec::new(), true, false)),
+                None,
+                Some((
+                    "master".to_string(),
+                    vec![SharedString::from("origin")],
+                    true
+                )),
             ],
-            "the uncommitted row shows the checked branch; HEAD's commit keeps it grouped with origin, unchecked"
-        );
-        assert_eq!(
-            row_chips(false),
-            vec![
-                Some(("master".to_string(), origin, false, true)),
-                Some(("origin/feature".to_string(), Vec::new(), true, false)),
-            ],
-            "with a clean tree HEAD's commit shows the one checked chip"
+            "the uncommitted row has no chip; HEAD's commit shows the one checked chip"
         );
     }
 
