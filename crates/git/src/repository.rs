@@ -1234,6 +1234,23 @@ pub trait GitRepository: Send + Sync {
 
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>>;
 
+    /// Runs `git <args>` for the git graph without a terminal. git can never
+    /// wait for input: stdin is closed, the editor is `true` and the terminal
+    /// prompt is off, so credentials can only come through `askpass`. `env`
+    /// is applied over the project environment `project_env`.
+    fn run_graph_command(
+        &self,
+        args: Vec<String>,
+        env: HashMap<String, String>,
+        askpass: Option<AskPassDelegate>,
+        project_env: Arc<HashMap<String, String>>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>>;
+
+    /// A hash of every tag and the object it points at, which changes
+    /// whenever a tag is created, moved or deleted.
+    fn tags_fingerprint(&self) -> BoxFuture<'_, Result<u64>>;
+
     fn set_trusted(&self, trusted: bool);
     fn is_trusted(&self) -> bool;
 
@@ -3009,6 +3026,64 @@ impl GitRepository for RealGitRepository {
                 let args: Vec<OsString> = vec!["worktree".into(), "repair".into()];
                 git.run(&args).await?;
                 Ok(())
+            })
+            .boxed()
+    }
+
+    fn run_graph_command(
+        &self,
+        args: Vec<String>,
+        env: HashMap<String, String>,
+        askpass: Option<AskPassDelegate>,
+        project_env: Arc<HashMap<String, String>>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        let working_directory = self.command_directory();
+        let git_directory = self.path();
+        let executor = cx.background_executor().clone();
+        let git_binary_path = self.system_git_binary_path.clone();
+        let is_trusted = self.is_trusted();
+        // Like push, not spawned on the background thread: a credential helper
+        // may open a window and is waited on.
+        async move {
+            let git_binary_path =
+                git_binary_path.context("git not found on $PATH, can't run git")?;
+            let git = GitBinary::new(
+                git_binary_path,
+                working_directory,
+                git_directory,
+                executor,
+                is_trusted,
+            );
+            let mut command_env = (*project_env).clone();
+            command_env.extend(env);
+            git.run_remote_command(askpass, &command_env, &args, |command| {
+                command
+                    .env("GIT_EDITOR", "true")
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn tags_fingerprint(&self) -> BoxFuture<'_, Result<u64>> {
+        let git = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let output = git
+                    .run_raw(&[
+                        "for-each-ref",
+                        "--format=%(objectname) %(refname)",
+                        "refs/tags",
+                    ])
+                    .await?;
+                let mut hasher = collections::FxHasher::default();
+                std::hash::Hash::hash(&output, &mut hasher);
+                Ok(std::hash::Hasher::finish(&hasher))
             })
             .boxed()
     }

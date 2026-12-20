@@ -860,9 +860,37 @@ pub struct Repository {
     latest_askpass_id: u64,
     repository_state: Shared<Task<Result<RepositoryState, String>>>,
     initial_graph_data: HashMap<(LogSource, LogOrder), InitialGitGraphData>,
+    graph_refresh: GraphRefreshState,
+    /// The worktrees being removed now, with every caller waiting on each, so
+    /// asking again for one already on its way out waits for that removal
+    /// rather than failing on a worktree git no longer knows.
+    worktrees_being_removed: HashMap<PathBuf, Vec<oneshot::Sender<Result<()>>>>,
     commit_data_handler: CommitDataHandlerState,
     commit_data: HashMap<Oid, CommitDataState>,
     auto_fetch: AutoFetchState,
+}
+
+/// When the cached graphs are thrown away and loaded again with `git log`.
+///
+/// One scan reports HEAD, the branch list and the stash separately, and
+/// reloading on each of them ran `git log` up to three times for one change.
+/// Instead the graphs remember the refs they were loaded against and reload
+/// once, when a scan ends with those refs changed or after a write asked for
+/// it.
+#[derive(Default)]
+struct GraphRefreshState {
+    /// A hash of HEAD, every branch, the stash and the tags when the cached
+    /// graphs were last thrown away. `None` until the first scan ends, so the
+    /// initial scans don't reload a graph that was just loaded.
+    loaded_against: Option<u64>,
+    /// Set by a write through `send_ref_write_job`: the scan after it reloads
+    /// the graphs even when the refs it sees look the same.
+    reload_requested: bool,
+    /// Scans running now, whose ref events are folded into the one reload at
+    /// their end.
+    scans_running: usize,
+    /// The tags as the last scan saw them, see `GitRepository::tags_fingerprint`.
+    tags_fingerprint: u64,
 }
 
 struct AutoFetchState {
@@ -1016,11 +1044,15 @@ pub enum RepositoryEvent {
     StatusesChanged,
     HeadChanged,
     BranchListChanged,
-    TagsChanged,
     StashEntriesChanged,
     GitWorktreeListChanged,
-    PendingOpsChanged { pending_ops: SumTree<PendingOps> },
+    PendingOpsChanged {
+        pending_ops: SumTree<PendingOps>,
+    },
     GraphEvent((LogSource, LogOrder), GitGraphEvent),
+    /// The cached graphs were thrown away because refs moved; views showing
+    /// a graph load it again. Sent at most once per scan.
+    GraphDataCleared,
 }
 
 #[derive(Clone, Debug)]
@@ -6767,6 +6799,8 @@ impl Repository {
             active_jobs: Default::default(),
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
             initial_graph_data: Default::default(),
+            graph_refresh: GraphRefreshState::default(),
+            worktrees_being_removed: Default::default(),
             commit_data: Default::default(),
             commit_data_handler: CommitDataHandlerState::Closed,
             auto_fetch: AutoFetchState::default(),
@@ -6821,29 +6855,167 @@ impl Repository {
             job_id: 0,
             pending_diff_base_loads: Default::default(),
             initial_graph_data: Default::default(),
+            graph_refresh: GraphRefreshState::default(),
+            worktrees_being_removed: Default::default(),
             commit_data: Default::default(),
             commit_data_handler: CommitDataHandlerState::Closed,
             auto_fetch: AutoFetchState::default(),
         }
     }
 
-    fn handle_subscribe_self(&mut self, event: &RepositoryEvent, _: &mut Context<Self>) {
-        // scan id greater than 2 means the initial snapshot was calculated,
-        // otherwise we don't need to refresh the graph state
+    fn handle_subscribe_self(&mut self, event: &RepositoryEvent, cx: &mut Context<Self>) {
         match event {
+            // A scan reloads the graphs once at its end, see `compute_snapshot`.
+            // These events also come from updates sent by the host of a shared
+            // project and from refreshing the branches after a fetch, which
+            // don't end in a scan.
             RepositoryEvent::HeadChanged
             | RepositoryEvent::BranchListChanged
             | RepositoryEvent::StashEntriesChanged => {
-                if self.scan_id > 2 {
-                    self.initial_graph_data.clear();
+                if self.graph_refresh.scans_running == 0 {
+                    self.refresh_graph_data(false, cx);
                 }
-            }
-            // Tags are only changed by explicit user actions, never during the initial scan.
-            RepositoryEvent::TagsChanged => {
-                self.initial_graph_data.clear();
             }
             _ => {}
         }
+    }
+
+    /// A hash of the refs a graph shows: HEAD, every branch and where it
+    /// points, the stash and the tags.
+    fn refs_fingerprint(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = collections::FxHasher::default();
+        let snapshot = &self.snapshot;
+        snapshot
+            .head_commit
+            .as_ref()
+            .map(|commit| &commit.sha)
+            .hash(&mut hasher);
+        snapshot
+            .branch
+            .as_ref()
+            .map(|branch| &branch.ref_name)
+            .hash(&mut hasher);
+        for branch in snapshot.branch_list.iter() {
+            branch.ref_name.hash(&mut hasher);
+            branch
+                .most_recent_commit
+                .as_ref()
+                .map(|commit| &commit.sha)
+                .hash(&mut hasher);
+        }
+        for entry in snapshot.stash_entries.entries.iter() {
+            entry.oid.hash(&mut hasher);
+        }
+        self.graph_refresh.tags_fingerprint.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Throws the cached graphs away, and tells the views to load them again,
+    /// when `force` is set, a write asked for it or the refs moved since the
+    /// last time. Seeing the same refs again is a no-op, which is what folds
+    /// the several events of one change into one `git log`.
+    fn refresh_graph_data(&mut self, force: bool, cx: &mut Context<Self>) {
+        let fingerprint = self.refs_fingerprint();
+        let previous = self.graph_refresh.loaded_against.replace(fingerprint);
+        let requested = std::mem::take(&mut self.graph_refresh.reload_requested);
+        let refs_moved = previous.is_some_and(|previous| previous != fingerprint);
+        if force || requested || refs_moved {
+            self.initial_graph_data.clear();
+            cx.emit(RepositoryEvent::GraphDataCleared);
+        }
+    }
+
+    /// The channel a local repository's scans are sent downstream on, or
+    /// `None` for a repository of a remote project, which this side doesn't
+    /// scan.
+    fn local_scan_updates_tx(
+        &self,
+        cx: &App,
+    ) -> Option<Option<mpsc::UnboundedSender<DownstreamUpdate>>> {
+        self.git_store()
+            .and_then(|git_store| match &git_store.read(cx).state {
+                GitStoreState::Local { downstream, .. } => Some(
+                    downstream
+                        .as_ref()
+                        .map(|downstream| downstream.updates_tx.clone()),
+                ),
+                _ => None,
+            })
+    }
+
+    /// Call after anything that may have written refs, HEAD, the stash or the
+    /// worktree list: scans the repository and reloads the graphs once with
+    /// that scan. Git's own file events would trigger a scan too, but not
+    /// always (packed refs, a removed worktree), and not before the user
+    /// looks at the graph again.
+    pub fn after_ref_write(&mut self, cx: &mut Context<Self>) {
+        match self.local_scan_updates_tx(cx) {
+            Some(updates_tx) => {
+                self.graph_refresh.reload_requested = true;
+                self.schedule_scan(updates_tx, cx);
+            }
+            // The host scans a remote project and sends the refs over; the
+            // graphs are loaded from the host again right away.
+            None => self.refresh_graph_data(true, cx),
+        }
+    }
+
+    /// `send_job` for a job that may write refs: once it is done, whether it
+    /// succeeded or not, the repository is scanned and the graphs reloaded
+    /// with that scan, see `after_ref_write`.
+    fn send_ref_write_job<F, Fut, R>(
+        &mut self,
+        description: &'static str,
+        status: Option<SharedString>,
+        job: F,
+    ) -> oneshot::Receiver<R>
+    where
+        F: FnOnce(RepositoryState, AsyncApp) -> Fut + 'static,
+        Fut: Future<Output = R> + 'static,
+        R: Send + 'static,
+    {
+        let this = self.this.clone();
+        self.send_job(description, status, move |state, mut cx| {
+            let job = job(state, cx.clone());
+            async move {
+                let result = job.await;
+                this.update(&mut cx, |this, cx| this.after_ref_write(cx))
+                    .ok();
+                result
+            }
+        })
+    }
+
+    /// Runs `git <args>` for the git graph in the background, without a
+    /// terminal, see `GitRepository::run_graph_command`. The repository is
+    /// scanned afterwards and the graphs reloaded once, also when the command
+    /// failed, since a merge or rebase that stops on conflicts has still
+    /// moved refs. Only local repositories run them.
+    pub fn run_graph_command(
+        &mut self,
+        status: SharedString,
+        args: Vec<String>,
+        env: HashMap<String, String>,
+        askpass: Option<AskPassDelegate>,
+    ) -> oneshot::Receiver<Result<RemoteCommandOutput>> {
+        self.send_ref_write_job(
+            "run_graph_command",
+            Some(status),
+            move |state, cx| async move {
+                let RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) = state
+                else {
+                    bail!("git graph commands only run in a local repository");
+                };
+                backend
+                    .run_graph_command(args, env, askpass, environment, cx)
+                    .await
+            },
+        )
     }
 
     pub fn git_store(&self) -> Option<Entity<GitStore>> {
@@ -8561,7 +8733,7 @@ impl Repository {
         let id = self.id;
         cx.spawn(async move |this, cx| {
             this.update(cx, |this, _| {
-                this.send_job("stash_pop", None, move |git_repo, _cx| async move {
+                this.send_ref_write_job("stash_pop", None, move |git_repo, _cx| async move {
                     match git_repo {
                         RepositoryState::Local(LocalRepositoryState {
                             backend,
@@ -8595,7 +8767,7 @@ impl Repository {
         let id = self.id;
         cx.spawn(async move |this, cx| {
             this.update(cx, |this, _| {
-                this.send_job("stash_apply", None, move |git_repo, _cx| async move {
+                this.send_ref_write_job("stash_apply", None, move |git_repo, _cx| async move {
                     match git_repo {
                         RepositoryState::Local(LocalRepositoryState {
                             backend,
@@ -9745,11 +9917,10 @@ impl Repository {
 
     fn create_ref(&mut self, ref_name: String, commit: String) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
-        let this = self.this.clone();
-        self.send_job(
+        self.send_ref_write_job(
             "create_ref",
             Some(format!("git update-ref {ref_name} {commit}").into()),
-            move |repo, mut cx| async move {
+            move |repo, _cx| async move {
                 match repo {
                     RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
                         backend.create_ref(ref_name, commit).await?;
@@ -9765,10 +9936,6 @@ impl Repository {
                             .await?;
                     }
                 }
-
-                this.update(&mut cx, |_, cx| {
-                    cx.emit(RepositoryEvent::TagsChanged);
-                })?;
                 Ok(())
             },
         )
@@ -9796,7 +9963,7 @@ impl Repository {
         commit: Option<String>,
     ) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
-        self.send_job("edit_ref", None, move |repo, _cx| async move {
+        self.send_ref_write_job("edit_ref", None, move |repo, _cx| async move {
             match repo {
                 RepositoryState::Local(LocalRepositoryState { backend, .. }) => match commit {
                     Some(commit) => backend.update_ref(ref_name, commit).await,
@@ -9911,86 +10078,72 @@ impl Repository {
         )
     }
 
+    /// Removes the linked worktree at `path`. Asking again while it is being
+    /// removed waits for that removal and gets its result.
     pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
+        let (result_tx, result_rx) = oneshot::channel();
+        if let Some(waiters) = self.worktrees_being_removed.get_mut(&path) {
+            waiters.push(result_tx);
+            return result_rx;
+        }
+        self.worktrees_being_removed
+            .insert(path.clone(), vec![result_tx]);
+
         let id = self.id;
         let repository_anchor_path: Arc<Path> = self.linked_worktree_anchor_path().into();
-        self.send_job(
+        let this = self.this.clone();
+        let _ = self.send_job(
             "remove_worktree",
             Some(format!("git worktree remove: {}", path.display()).into()),
-            move |repo, cx| async move {
-                match repo {
+            move |repo, mut cx| async move {
+                let result = match repo {
+                    // Kept inside the `Local` arm so that for remote projects
+                    // the directory is removed on the remote machine, where
+                    // the `GitRemoveWorktree` request is handled against the
+                    // local repository of the headless server.
                     RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) => {
-                        // When forcing, delete the worktree directory ourselves before
-                        // invoking git. `git worktree remove` can remove the admin
-                        // metadata in `.git/worktrees/<name>` but fail to delete the
-                        // working directory (it continues past directory-removal errors),
-                        // leaving an orphaned folder on disk. Deleting first guarantees
-                        // the directory is gone, and `git worktree remove --force`
-                        // tolerates a missing working tree while cleaning up the admin
-                        // entry. We keep this inside the `Local` arm so that for remote
-                        // projects the deletion runs on the remote machine (where the
-                        // `GitRemoveWorktree` RPC is handled against the local repo on
-                        // the headless server) using its own filesystem.
-                        //
-                        // After a successful removal, also delete any empty ancestor
-                        // directories between the worktree path and the configured
-                        // base directory used when creating linked worktrees.
-                        //
-                        // Non-force removals are left untouched before git runs:
-                        // `git worktree remove` must see the dirty working tree to
-                        // refuse the operation.
-                        if force {
-                            fs.remove_dir(
-                                &path,
-                                RemoveOptions {
-                                    recursive: true,
-                                    ignore_if_not_exists: true,
-                                },
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("failed to delete worktree directory '{}'", path.display())
-                            })?;
-                        }
-
-                        backend.remove_worktree(path.clone(), force).await?;
-
-                        let managed_worktree_base = cx.update(|cx| {
-                            let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
-                            worktrees_directory_for_repo(
-                                &repository_anchor_path,
-                                setting,
-                                PathStyle::local(),
-                            )
-                            .log_err()
-                        });
-
-                        if let Some(managed_worktree_base) = managed_worktree_base {
-                            remove_empty_managed_worktree_ancestors(
-                                fs.as_ref(),
-                                &path,
-                                &managed_worktree_base,
-                            )
-                            .await;
-                        }
-
-                        Ok(())
+                        remove_local_worktree(
+                            backend,
+                            fs,
+                            path.clone(),
+                            force,
+                            repository_anchor_path,
+                            &mut cx,
+                        )
+                        .await
                     }
-                    RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
-                        client
-                            .request(proto::GitRemoveWorktree {
-                                project_id: project_id.0,
-                                repository_id: id.to_proto(),
-                                path: path.to_string_lossy().to_string(),
-                                force,
-                            })
-                            .await?;
+                    RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => client
+                        .request(proto::GitRemoveWorktree {
+                            project_id: project_id.0,
+                            repository_id: id.to_proto(),
+                            path: path.to_string_lossy().to_string(),
+                            force,
+                        })
+                        .await
+                        .map(|_| ()),
+                };
 
-                        Ok(())
+                this.update(&mut cx, |this, cx| {
+                    let waiters = this
+                        .worktrees_being_removed
+                        .remove(&path)
+                        .unwrap_or_default();
+                    let mut result = Some(result);
+                    for waiter in waiters {
+                        let shared = match result.as_ref() {
+                            Some(Ok(())) => Ok(()),
+                            Some(Err(error)) => Err(anyhow!("{error:#}")),
+                            None => Ok(()),
+                        };
+                        // The first caller gets the error itself, with its causes.
+                        waiter.send(result.take().unwrap_or(shared)).ok();
                     }
-                }
+                    this.after_ref_write(cx);
+                })
+                .ok();
             },
-        )
+        );
+        result_rx
     }
 
     pub fn rename_worktree(
@@ -10224,7 +10377,7 @@ impl Repository {
     ) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         let flag = delete_branch_flag(is_remote, force);
-        self.send_job(
+        self.send_ref_write_job(
             "delete_branch",
             Some(format!("git branch {flag} {branch_name}").into()),
             move |repo, _cx| async move {
@@ -10259,7 +10412,7 @@ impl Repository {
         new_name: String,
     ) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
-        self.send_job(
+        self.send_ref_write_job(
             "rename_branch",
             Some(format!("git branch -m {branch} {new_name}").into()),
             move |repo, _cx| async move {
@@ -11088,6 +11241,127 @@ pub fn worktrees_directory_for_repo(
     }
 
     Ok(resolved)
+}
+
+/// Removes a linked worktree of a local repository.
+///
+/// When forcing, the directory is first renamed to a sibling trash name,
+/// which is instant, then `git worktree remove` drops the admin entry in
+/// `.git/worktrees/<name>`, which tolerates the missing working tree, and the
+/// trash is deleted in the background, outside the repository's job queue.
+/// Deleting a large worktree (`node_modules`, `target`) inside the job used to
+/// hold up every other git job of the repository for as long as it took.
+/// Deleting before git runs also keeps `git worktree remove` from removing the
+/// admin entry but leaving the directory when it fails to delete a file.
+///
+/// Windows refuses to rename a directory a program holds a file or its
+/// working directory in; then it is deleted in place, as before.
+///
+/// Non-forced removals leave the directory to git: `git worktree remove` must
+/// see a dirty working tree to refuse.
+async fn remove_local_worktree(
+    backend: Arc<dyn GitRepository>,
+    fs: Arc<dyn Fs>,
+    path: PathBuf,
+    force: bool,
+    repository_anchor_path: Arc<Path>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let mut trash = None;
+    if force && fs.is_dir(&path).await {
+        let trash_path = worktree_trash_path(&path);
+        match fs
+            .rename(
+                &path,
+                &trash_path,
+                fs::RenameOptions {
+                    overwrite: false,
+                    ignore_if_exists: false,
+                    create_parents: false,
+                },
+            )
+            .await
+        {
+            Ok(()) => trash = Some(trash_path),
+            Err(rename_error) => {
+                log::info!(
+                    "couldn't move worktree {} aside, deleting it in place: {rename_error:#}",
+                    path.display()
+                );
+                fs.remove_dir(
+                    &path,
+                    RemoveOptions {
+                        recursive: true,
+                        ignore_if_not_exists: true,
+                    },
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "Couldn't delete the worktree folder {}. A program still has a file or \
+                         its working directory in it, such as a terminal, an editor or a build; \
+                         close it and remove the worktree again.",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+    }
+
+    if let Err(error) = backend.remove_worktree(path.clone(), force).await {
+        // git no longer knowing the worktree, with its directory gone, means
+        // it was already removed: a second click, or another program.
+        let already_removed =
+            format!("{error:#}").contains("is not a working tree") && !fs.is_dir(&path).await;
+        if !already_removed {
+            if let Some(trash) = &trash {
+                fs.rename(trash, &path, fs::RenameOptions::default())
+                    .await
+                    .log_err();
+            }
+            return Err(error);
+        }
+    }
+
+    let managed_worktree_base = cx.update(|cx| {
+        let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
+        worktrees_directory_for_repo(&repository_anchor_path, setting, PathStyle::local()).log_err()
+    });
+    cx.background_spawn(async move {
+        if let Some(trash) = trash {
+            fs.remove_dir(
+                &trash,
+                RemoveOptions {
+                    recursive: true,
+                    ignore_if_not_exists: true,
+                },
+            )
+            .await
+            .with_context(|| format!("deleting removed worktree {}", trash.display()))
+            .log_err();
+        }
+        // After the trash is gone, so the directories it sat in are empty.
+        if let Some(managed_worktree_base) = managed_worktree_base {
+            remove_empty_managed_worktree_ancestors(fs.as_ref(), &path, &managed_worktree_base)
+                .await;
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+/// A free sibling path to move a worktree being removed to: on the same
+/// volume, so the move is a rename, and hidden.
+fn worktree_trash_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    path.with_file_name(format!(".{name}.zed-removed-{nanos}"))
 }
 
 async fn remove_empty_managed_worktree_ancestors(fs: &dyn Fs, child_path: &Path, base_path: &Path) {
@@ -14095,6 +14369,7 @@ async fn compute_snapshot(
 
     let (id, work_directory_abs_path, prev_snapshot) = this.update(cx, |this, _| {
         this.paths_needing_status_update.clear();
+        this.graph_refresh.scans_running += 1;
         (
             this.id,
             this.work_directory_abs_path.clone(),
@@ -14118,13 +14393,19 @@ async fn compute_snapshot(
         let backend = backend.clone();
         async move { backend.remote_urls().await }
     };
-    let (branches, head_commit, all_worktrees, mut remote_urls) = futures::future::join4(
-        branches_future,
-        head_commit_future,
-        worktrees_future,
-        remote_urls_future,
-    )
-    .await;
+    let tags_fingerprint_future = {
+        let backend = backend.clone();
+        async move { backend.tags_fingerprint().await.log_err() }
+    };
+    let (branches, head_commit, all_worktrees, mut remote_urls, tags_fingerprint) =
+        futures::future::join5(
+            branches_future,
+            head_commit_future,
+            worktrees_future,
+            remote_urls_future,
+            tags_fingerprint_future,
+        )
+        .await;
     log::debug!("fetched branches, head commit, worktrees, remotes");
 
     let BranchesScanResult {
@@ -14149,6 +14430,9 @@ async fn compute_snapshot(
         let branch_list_changed = *branch_list != *this.snapshot.branch_list;
         let branch_list_error_changed = branch_list_error != this.snapshot.branch_list_error;
         let worktrees_changed = *linked_worktrees != *this.snapshot.linked_worktrees;
+        if let Some(tags_fingerprint) = tags_fingerprint {
+            this.graph_refresh.tags_fingerprint = tags_fingerprint;
+        }
 
         this.snapshot = RepositorySnapshot {
             id,
@@ -14278,6 +14562,12 @@ async fn compute_snapshot(
         this.snapshot.merge = merge_details;
         this.snapshot.statuses_by_path = statuses_by_path;
         this.snapshot.stash_entries = stash_entries;
+
+        // One reload for everything this scan found moved. The events above
+        // reach `handle_subscribe_self` only after this, and see the same
+        // refs again.
+        this.graph_refresh.scans_running = this.graph_refresh.scans_running.saturating_sub(1);
+        this.refresh_graph_data(false, cx);
 
         this.snapshot.clone()
     })

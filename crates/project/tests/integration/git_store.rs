@@ -1526,6 +1526,96 @@ mod git_worktrees {
     }
 
     #[gpui::test]
+    async fn test_force_remove_worktree_twice_runs_once_and_leaves_nothing_behind(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        cx.executor().run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project.repositories(cx).values().next().unwrap().clone()
+        });
+
+        let worktree_path = PathBuf::from(path!("/worktrees/root/feature/root"));
+        let worktree_parent = PathBuf::from(path!("/worktrees/root/feature"));
+        let worktree_base = PathBuf::from(path!("/worktrees/root"));
+
+        cx.update(|cx| {
+            repository.update(cx, |repository, _| {
+                repository.create_worktree(
+                    git::repository::CreateWorktreeTarget::NewBranch {
+                        branch_name: "feature".to_string(),
+                        base_sha: Some("abc123".to_string()),
+                    },
+                    worktree_path.clone(),
+                )
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        fs.insert_tree(
+            worktree_path.join("target"),
+            json!({ "big.bin": "build output", "debug": { "deps.bin": "more" } }),
+        )
+        .await;
+        cx.executor().run_until_parked();
+
+        // A second click while the first removal runs gets the first's result
+        // instead of failing on a worktree git no longer knows.
+        let (first, second) = cx.update(|cx| {
+            repository.update(cx, |repository, _| {
+                (
+                    repository.remove_worktree(worktree_path.clone(), true),
+                    repository.remove_worktree(worktree_path.clone(), true),
+                )
+            })
+        });
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        cx.executor().run_until_parked();
+
+        // Neither the directory, the trash it was moved to, git's admin entry
+        // nor the empty managed directories are left.
+        assert!(!Fs::is_dir(fs.as_ref(), &worktree_path).await);
+        assert!(!Fs::is_dir(fs.as_ref(), &worktree_parent).await);
+        assert!(Fs::is_dir(fs.as_ref(), &worktree_base).await);
+        let worktrees = cx
+            .update(|cx| repository.update(cx, |repository, _| repository.worktrees()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            worktrees
+                .iter()
+                .all(|worktree| worktree.path != worktree_path),
+            "the removed worktree is still listed: {worktrees:?}"
+        );
+
+        // Removing it once more, from a menu opened before the graph reloaded,
+        // finds it already gone, which is what was asked for.
+        cx.update(|cx| {
+            repository.update(cx, |repository, _| {
+                repository.remove_worktree(worktree_path.clone(), true)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_remove_worktree_uses_bare_repository_identity_for_managed_parent_directories(
         cx: &mut TestAppContext,
     ) {

@@ -8304,7 +8304,7 @@ impl GitPanel {
                                 this.update_commit_history_entries(only_appended, cx);
                             }
                         }
-                        RepositoryEvent::TagsChanged => this.fetch_commit_history_entries(cx),
+                        RepositoryEvent::GraphDataCleared => this.fetch_commit_history_entries(cx),
                         _ => {}
                     }
                 },

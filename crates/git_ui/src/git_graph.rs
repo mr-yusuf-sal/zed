@@ -15,7 +15,7 @@ use crate::{
     rename_branch_modal,
     working_tree_changes::WorkingTreeChanges,
 };
-use anyhow::Context as _;
+use anyhow::{Context as _, anyhow};
 use askpass::AskPassDelegate;
 use collections::{BTreeMap, BTreeSet, HashMap, HashSet, IndexSet};
 use db::kvp::KeyValueStore;
@@ -67,6 +67,7 @@ use zed_actions::{
     search::{SelectNextMatch, SelectPreviousMatch, ToggleCaseSensitive},
 };
 
+use git_ui_core::{askpass_modal::AskPassModal, notifications::show_error_toast};
 use theme::AccentColors;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
@@ -95,6 +96,25 @@ const ABORT_OPERATION_DETAIL: &str = "The repository goes back to where it was b
 const HARD_RESET_WARNING: &str =
     "Uncommitted changes will be lost, and commits after this one will no longer be on the branch.";
 const GIT_SCRIPT_ALIAS: &str = "zed-graph-script";
+/// The key every git command that moves HEAD or rewrites history runs
+/// under, see `git_action_key`: only one of them runs at a time.
+const HISTORY_GIT_ACTION: &str = "history";
+/// Git commands that move HEAD, rewrite history or change the working tree.
+const HISTORY_GIT_COMMANDS: &[&str] = &[
+    "merge",
+    "rebase",
+    "cherry-pick",
+    "revert",
+    "reset",
+    "commit",
+    "bisect",
+    "switch",
+    "checkout",
+    "stash",
+    GIT_SCRIPT_ALIAS,
+];
+const HISTORY_ACTION_RUNNING: &str = "Another git command that changes history is running";
+const GIT_ACTION_RUNNING: &str = "Running…";
 /// Prefix of the environment variables that carry a graph script's
 /// arguments. Like the todo list's variable, it can't start with `ZED_`.
 const GIT_SCRIPT_ARG_PREFIX: &str = "GIT_GRAPH_ARG_";
@@ -1682,6 +1702,32 @@ pub(crate) fn with_git_panel(
 
 /// A menu entry that is disabled while `blocker` is set, with the blocker
 /// shown beside it, so the reason isn't left to guesswork.
+/// The git subcommand in `args`, past any `-c name=value` and other options
+/// given to git itself.
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-c" {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return Some(arg);
+        }
+    }
+    None
+}
+
+/// What a git command run by the graph is guarded under, so clicking it again
+/// while it runs does nothing: one key for every command that moves HEAD or
+/// rewrites history, since two of them at once would fight over the same
+/// branch, and the command line itself for one that writes a single ref or a
+/// remote.
+fn git_action_key(args: &[String]) -> String {
+    match git_subcommand(args) {
+        Some(command) if HISTORY_GIT_COMMANDS.contains(&command) => HISTORY_GIT_ACTION.to_string(),
+        _ => format!("git {}", args.join(" ")),
+    }
+}
+
 fn blockable_entry(
     label: impl Into<SharedString>,
     blocker: Option<&'static str>,
@@ -2022,6 +2068,28 @@ struct GraphWorktree {
     path: PathBuf,
 }
 
+/// What the chips show ahead of the repository while a git command that
+/// deletes, moves or checks out a ref runs: the reload that shows its real
+/// effect only comes after the command and a scan. Taken back when the
+/// command fails, and dropped with the first reload after it succeeds.
+#[derive(Default)]
+struct RefOverlay {
+    id: usize,
+    /// The command succeeded, so the next reload shows the same thing.
+    done: bool,
+    /// Decorations, as in `ref_names`, not shown.
+    hidden: Vec<SharedString>,
+    /// Decorations shown on a commit that the graph doesn't have them on yet.
+    added: Vec<(Oid, SharedString)>,
+    hidden_worktrees: Vec<PathBuf>,
+}
+
+impl RefOverlay {
+    fn is_empty(&self) -> bool {
+        self.hidden.is_empty() && self.added.is_empty() && self.hidden_worktrees.is_empty()
+    }
+}
+
 /// A local branch that a context menu offers to delete.
 #[derive(Clone)]
 struct BranchDeletion {
@@ -2194,10 +2262,18 @@ pub struct GitGraph {
     /// nothing was fetched from yet can still be pushed to.
     remote_names: Vec<String>,
     _remote_names_task: Option<Task<()>>,
+    /// The git commands this graph runs now, by `git_action_key`, with what
+    /// the running strip shows for each.
+    running_git_actions: BTreeMap<String, SharedString>,
+    ref_overlays: Vec<RefOverlay>,
+    next_ref_overlay_id: usize,
 }
 
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
+        // Whatever finished commands showed ahead of the repository is in the
+        // graph being loaded now.
+        self.ref_overlays.retain(|overlay| !overlay.done);
         if self.pending_select_sha.is_none() {
             self.pending_select_sha = self.selected_commit_sha;
         }
@@ -2531,6 +2607,9 @@ impl GitGraph {
             nav_history: None,
             remote_names: Vec::new(),
             _remote_names_task: None,
+            running_git_actions: BTreeMap::default(),
+            ref_overlays: Vec::new(),
+            next_ref_overlay_id: 0,
         };
 
         this.apply_saved_split_ratio(cx);
@@ -2881,20 +2960,11 @@ impl GitGraph {
                     }
                 }
             }
-            RepositoryEvent::TagsChanged => {
+            // The repository threw its graph away because refs moved. It does
+            // so once per scan, however many of HEAD, the branches, the tags
+            // and the stash changed, and not for the initial scans.
+            RepositoryEvent::GraphDataCleared => {
                 self.reload_after_ref_change(cx);
-            }
-            RepositoryEvent::HeadChanged
-            | RepositoryEvent::BranchListChanged
-            | RepositoryEvent::StashEntriesChanged => {
-                // Only invalidate if we scanned atleast once,
-                // meaning we are not inside the initial repo loading state
-                // NOTE: this fixes an loading performance regression
-                // The threshold matches the one `Repository` clears its cached
-                // graph data at; below it the reload would rebuild the same data.
-                if repository.read(cx).scan_id > 2 {
-                    self.reload_after_ref_change(cx);
-                }
             }
             RepositoryEvent::GitWorktreeListChanged => cx.notify(),
             RepositoryEvent::GraphEvent(_, _) => {}
@@ -2987,7 +3057,12 @@ impl GitGraph {
         let repository = repository.read(cx);
         let name_anchor_path = repository.main_worktree_abs_path();
         for worktree in repository.linked_worktrees() {
-            if worktree.is_bare {
+            if worktree.is_bare
+                || self
+                    .ref_overlays
+                    .iter()
+                    .any(|overlay| overlay.hidden_worktrees.contains(&worktree.path))
+            {
                 continue;
             }
             let Some(sha) = worktree.sha.parse::<Oid>().log_err() else {
@@ -4540,27 +4615,38 @@ impl GitGraph {
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
-        let (task, error_title) = match action {
-            StashAction::Apply => (
-                repository.update(cx, |repo, cx| repo.stash_apply(Some(stash_index), cx)),
-                "Failed to apply stash",
-            ),
-            StashAction::Pop => (
-                repository.update(cx, |repo, cx| repo.stash_pop(Some(stash_index), cx)),
-                "Failed to pop stash",
-            ),
+        let verb = match action {
+            StashAction::Apply => "apply",
+            StashAction::Pop => "pop",
+            StashAction::Drop => "drop",
+        };
+        let label = format!("git stash {verb} stash@{{{stash_index}}}").into();
+        let key = HISTORY_GIT_ACTION.to_string();
+        let Some(overlay_id) = self.begin_git_action(key.clone(), label, RefOverlay::default(), cx)
+        else {
+            return;
+        };
+        let task = match action {
+            StashAction::Apply => {
+                repository.update(cx, |repo, cx| repo.stash_apply(Some(stash_index), cx))
+            }
+            StashAction::Pop => {
+                repository.update(cx, |repo, cx| repo.stash_pop(Some(stash_index), cx))
+            }
             StashAction::Drop => {
                 let receiver =
                     repository.update(cx, |repo, cx| repo.stash_drop(Some(stash_index), cx));
-                (
-                    cx.background_spawn(async move { receiver.await? }),
-                    "Failed to drop stash",
-                )
+                cx.background_spawn(async move { receiver.await? })
             }
         };
-        task.detach_and_prompt_err(error_title, window, cx, |error, _, _| {
-            Some(error.to_string())
-        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.end_git_action(&key, overlay_id, result, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn copy_commit_sha(&mut self, entry_index: usize, cx: &mut Context<Self>) {
@@ -5810,17 +5896,15 @@ impl GitGraph {
 
     fn render_bisect_banner(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().status();
+        let busy = self.history_action_blocker().is_some();
         let mark_button = |id: &'static str, label: &'static str, tooltip: &'static str| {
             Button::new(id, label)
                 .label_size(LabelSize::Small)
                 .style(ButtonStyle::Filled)
+                .disabled(busy)
                 .tooltip(Tooltip::text(tooltip))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.run_git_in_terminal(
-                        vec!["bisect".to_string(), label.to_lowercase()],
-                        window,
-                        cx,
-                    );
+                    this.run_git(vec!["bisect".to_string(), label.to_lowercase()], window, cx);
                 }))
         };
 
@@ -5858,28 +5942,22 @@ impl GitGraph {
                 Button::new("bisect-skip", "Skip")
                     .label_size(LabelSize::Small)
                     .style(ButtonStyle::Subtle)
+                    .disabled(busy)
                     .tooltip(Tooltip::text("The checked-out commit can't be tested"))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_git_in_terminal(
-                            vec!["bisect".to_string(), "skip".to_string()],
-                            window,
-                            cx,
-                        );
+                        this.run_git(vec!["bisect".to_string(), "skip".to_string()], window, cx);
                     })),
             )
             .child(
                 Button::new("bisect-reset", "End Bisect")
                     .label_size(LabelSize::Small)
                     .style(ButtonStyle::Subtle)
+                    .disabled(busy)
                     .tooltip(Tooltip::text(
                         "Stop bisecting and check out the branch it started from",
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_git_in_terminal(
-                            vec!["bisect".to_string(), "reset".to_string()],
-                            window,
-                            cx,
-                        );
+                        this.run_git(vec!["bisect".to_string(), "reset".to_string()], window, cx);
                     })),
             )
             .into_any_element()
@@ -5892,6 +5970,7 @@ impl GitGraph {
         }
         let colors = cx.theme().status();
         let command = operation.command();
+        let busy = self.history_action_blocker().is_some();
 
         Some(
             h_flex()
@@ -5920,13 +5999,14 @@ impl GitGraph {
                 .child(
                     Button::new("operation-continue", "Continue")
                         .label_size(LabelSize::Small)
+                        .disabled(busy)
                         .style(ButtonStyle::Filled)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             // Continuing a merge, rebase or cherry-pick opens an
                             // editor for the commit message; `core.editor=true`
                             // accepts git's message so the task doesn't wait on an
                             // editor inside the terminal.
-                            this.run_git_in_terminal(
+                            this.run_git(
                                 vec![
                                     "-c".to_string(),
                                     "core.editor=true".to_string(),
@@ -5942,10 +6022,11 @@ impl GitGraph {
                     this.child(
                         Button::new("operation-skip", "Skip")
                             .label_size(LabelSize::Small)
+                            .disabled(busy)
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Drop the commit that stopped and go on"))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.run_git_in_terminal(
+                                this.run_git(
                                     vec![command.to_string(), "--skip".to_string()],
                                     window,
                                     cx,
@@ -5956,9 +6037,10 @@ impl GitGraph {
                 .child(
                     Button::new("operation-abort", "Abort")
                         .label_size(LabelSize::Small)
+                        .disabled(busy)
                         .style(ButtonStyle::Subtle)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.confirm_and_run_git_in_terminal(
+                            this.confirm_and_run_git(
                                 format!("Abort the {}?", operation.label().to_lowercase()),
                                 ABORT_OPERATION_DETAIL,
                                 "Abort",
@@ -6261,7 +6343,7 @@ impl GitGraph {
                 .rev()
                 .map(|sha| sha.to_string()),
         );
-        self.run_git_in_terminal(args, window, cx);
+        self.run_git(args, window, cx);
     }
 
     fn revert_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6273,7 +6355,7 @@ impl GitGraph {
                 .iter()
                 .map(|sha| sha.to_string()),
         );
-        self.run_git_in_terminal(args, window, cx);
+        self.run_git(args, window, cx);
     }
 
     fn has_staged_changes(repository: &Repository) -> bool {
@@ -6506,32 +6588,29 @@ impl GitGraph {
         );
     }
 
-    /// Runs a git command that changes the repository in a terminal task rather
-    /// than through a `Repository` job: merges, rebases, cherry-picks and
-    /// reverts can stop on conflicts, and the terminal keeps git's own output
-    /// in front of the user, while the task's tab closes again on success.
-    fn run_git_in_terminal(
-        &mut self,
-        args: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Runs a git command that changes the repository. In a local project it
+    /// runs in the background, without a terminal, see `run_git_in_background`.
+    /// The host runs it for a shared or remote project, in a terminal task
+    /// there, since a git command can't be sent over as is.
+    fn run_git(&mut self, args: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let label = format!("git {}", args.join(" "));
-        self.run_git_script_in_terminal(label, r#"git "$@""#, args, HashMap::default(), window, cx);
+        if self.runs_git_in_background(cx) {
+            self.run_git_in_background(label, args, HashMap::default(), window, cx);
+        } else {
+            self.run_git_script(label, r#"git "$@""#, args, HashMap::default(), window, cx);
+        }
     }
 
-    /// Runs a shell script through git in a terminal task, for operations
-    /// that take more than one git command or a pipe. The script is handed to
-    /// git as an alias set through the environment, so git's own `sh` runs it
-    /// on every platform, from the top of the work tree. `args` become `$1`,
-    /// `$2`, ….
+    /// Runs a shell script through git, for operations that take more than
+    /// one git command or a pipe. The script is handed to git as an alias set
+    /// through the environment, so git's own `sh` runs it on every platform,
+    /// from the top of the work tree. `args` become `$1`, `$2`, ….
     ///
-    /// The terminal joins a task's arguments into one command line for the
-    /// user's shell without quoting them, so PowerShell would take
-    /// `HEAD@{1}`, a message with spaces or a `$` apart. The arguments are
-    /// passed in the environment instead, and the command line is only
-    /// `git <alias>`, which no shell can misread.
-    fn run_git_script_in_terminal(
+    /// The arguments are passed in the environment, and the command line is
+    /// only `git <alias>`: a terminal joins a task's arguments into one
+    /// command line for the user's shell without quoting them, so PowerShell
+    /// would take `HEAD@{1}`, a message with spaces or a `$` apart.
+    fn run_git_script(
         &mut self,
         label: String,
         script: &str,
@@ -6541,9 +6620,335 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) {
         let env = git_script_env(script, args, env);
-        self.run_git_task(label, vec![GIT_SCRIPT_ALIAS.to_string()], env, window, cx);
+        let args = vec![GIT_SCRIPT_ALIAS.to_string()];
+        if self.runs_git_in_background(cx) {
+            self.run_git_in_background(label, args, env, window, cx);
+        } else {
+            self.run_git_task(label, args, env, window, cx);
+        }
     }
 
+    fn runs_git_in_background(&self, cx: &App) -> bool {
+        self.git_store.read(cx).is_local()
+    }
+
+    /// Runs `git <args>` through the repository's job queue, with no terminal
+    /// or console window: editors and prompts are turned off, and a push asks
+    /// for credentials in a modal. The repository is scanned when it is done
+    /// and the graph reloaded once. While it runs, the strip under the search
+    /// bar says so, clicking it again does nothing, and the chips it deletes
+    /// or moves already show the result. A failure shows git's output in a
+    /// toast, except a merge, rebase, cherry-pick or revert that stopped on
+    /// conflicts, which shows the banner for continuing or aborting it.
+    fn run_git_in_background(
+        &mut self,
+        label: String,
+        args: Vec<String>,
+        env: HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let key = git_action_key(&args);
+        let overlay = self.ref_overlay_for(&args);
+        let Some(overlay_id) =
+            self.begin_git_action(key.clone(), label.clone().into(), overlay, cx)
+        else {
+            return;
+        };
+        let askpass = (git_subcommand(&args) == Some("push"))
+            .then(|| self.askpass_delegate(label.clone(), window, cx));
+        let receiver = repository.update(cx, |repository, _| {
+            repository.run_graph_command(label.clone().into(), args, env, askpass)
+        });
+        let git_dir = repository.read(cx).repository_dir_abs_path.clone();
+        let fs = self
+            .workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project().read(cx).fs().clone());
+        let operation_before = self.operation_in_progress;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("the git job was canceled")))
+                .map(|_| ());
+            // A merge, rebase, cherry-pick or revert that stops on conflicts
+            // exits with an error, but it is waiting for the user rather than
+            // failed.
+            let stopped_on_conflicts = match (&result, &fs) {
+                (Err(_), Some(fs)) if key == HISTORY_GIT_ACTION => {
+                    let operation = OperationInProgress::detect(fs.as_ref(), &git_dir).await;
+                    operation.filter(|_| operation_before.is_none())
+                }
+                _ => None,
+            };
+            this.update(cx, |this, cx| {
+                let result = match stopped_on_conflicts {
+                    Some(operation) => {
+                        this.operation_in_progress = Some(operation);
+                        Ok(())
+                    }
+                    None => result,
+                };
+                this.end_git_action(&key, overlay_id, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Marks the git action `key` as running and shows `overlay` ahead of it.
+    /// Returns the overlay's id, or `None` when the same action is already
+    /// running, in which case nothing should run.
+    fn begin_git_action(
+        &mut self,
+        key: String,
+        label: SharedString,
+        overlay: RefOverlay,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if self.running_git_actions.contains_key(&key) {
+            return None;
+        }
+        self.running_git_actions.insert(key, label);
+        let id = self.next_ref_overlay_id;
+        self.next_ref_overlay_id += 1;
+        if !overlay.is_empty() {
+            self.ref_overlays.push(RefOverlay { id, ..overlay });
+        }
+        cx.notify();
+        Some(id)
+    }
+
+    /// Ends the git action `key` begun by `begin_git_action`. Its overlay
+    /// stays until the reload after a success and is taken back after a
+    /// failure, which is shown in a toast.
+    fn end_git_action(
+        &mut self,
+        key: &str,
+        overlay_id: usize,
+        result: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = self.running_git_actions.remove(key);
+        match result {
+            Ok(()) => {
+                for overlay in &mut self.ref_overlays {
+                    if overlay.id == overlay_id {
+                        overlay.done = true;
+                    }
+                }
+            }
+            Err(error) => {
+                self.ref_overlays.retain(|overlay| overlay.id != overlay_id);
+                let label = label.unwrap_or_else(|| key.to_string().into());
+                let action = label.strip_prefix("git ").unwrap_or(&label).to_string();
+                match self.workspace.upgrade() {
+                    Some(workspace) => show_error_toast(workspace, action, error, cx),
+                    None => log::error!("{label} failed: {error:#}"),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn history_action_blocker(&self) -> Option<&'static str> {
+        self.running_git_actions
+            .contains_key(HISTORY_GIT_ACTION)
+            .then_some(HISTORY_ACTION_RUNNING)
+    }
+
+    /// A snapshot of the running git actions, for a menu built later.
+    fn running_git_action_keys(&self) -> Rc<HashSet<String>> {
+        Rc::new(self.running_git_actions.keys().cloned().collect())
+    }
+
+    fn askpass_delegate(
+        &self,
+        operation: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AskPassDelegate {
+        let workspace = self.workspace.clone();
+        let operation = operation.into();
+        let window = window.window_handle();
+        AskPassDelegate::new_with_cancellation(
+            &mut cx.to_async(),
+            move |prompt, tx, cancellation, cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.toggle_modal(window, cx, |window, cx| {
+                                AskPassModal::new(
+                                    operation.clone(),
+                                    prompt.into(),
+                                    tx,
+                                    cancellation,
+                                    window,
+                                    cx,
+                                )
+                            });
+                        })
+                    })
+                    .ok();
+            },
+        )
+    }
+
+    /// The commit a decoration is on in the loaded graph.
+    fn commit_with_decoration(&self, decoration: &str) -> Option<Oid> {
+        self.graph_data
+            .commits
+            .iter()
+            .find(|commit| commit.data.ref_names.iter().any(|name| name == decoration))
+            .map(|commit| commit.data.sha)
+    }
+
+    /// The checked-out branch's decoration and the commit it is on.
+    fn checked_out_decoration(&self) -> Option<(Oid, SharedString)> {
+        self.graph_data.commits.iter().find_map(|commit| {
+            commit
+                .data
+                .ref_names
+                .iter()
+                .find(|name| name.starts_with("HEAD -> "))
+                .map(|name| (commit.data.sha, name.clone()))
+        })
+    }
+
+    /// What the chips show while `git <args>` runs: deleted tags and branches
+    /// go, a moved branch shows on its new commit and a checkout moves the
+    /// checked-out mark. Other commands, history rewrites among them, only
+    /// show the running strip.
+    fn ref_overlay_for(&self, args: &[String]) -> RefOverlay {
+        let mut overlay = RefOverlay::default();
+        let Some(command) = git_subcommand(args) else {
+            return overlay;
+        };
+        let rest: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .skip_while(|arg| *arg != command)
+            .skip(1)
+            .collect();
+        let move_head_to = |overlay: &mut RefOverlay, target: Option<(Oid, SharedString)>| {
+            if let Some((sha, decoration)) = self.checked_out_decoration() {
+                let branch = decoration.trim_start_matches("HEAD -> ").to_string();
+                overlay.hidden.push(decoration);
+                overlay.added.push((sha, branch.into()));
+            }
+            if let Some(target) = target {
+                overlay.added.push(target);
+            }
+        };
+        match (command, rest.as_slice()) {
+            ("tag", ["-d", tags @ ..]) => {
+                for tag in tags {
+                    overlay.hidden.push(format!("tag: {tag}").into());
+                }
+            }
+            ("push", [remote, "--delete", name]) if !name.starts_with("refs/tags/") => {
+                overlay.hidden.push(format!("{remote}/{name}").into());
+            }
+            ("branch", ["-f", name, sha]) => {
+                if let Ok(sha) = sha.parse::<Oid>() {
+                    overlay.hidden.push(SharedString::from(name.to_string()));
+                    overlay.added.push((sha, name.to_string().into()));
+                }
+            }
+            ("switch", ["--detach", sha]) => {
+                let target = sha
+                    .parse::<Oid>()
+                    .ok()
+                    .map(|sha| (sha, SharedString::from("HEAD")));
+                move_head_to(&mut overlay, target);
+            }
+            ("switch", [branch]) => {
+                if let Some(sha) = self.commit_with_decoration(branch) {
+                    overlay.hidden.push(SharedString::from(branch.to_string()));
+                    move_head_to(
+                        &mut overlay,
+                        Some((sha, format!("HEAD -> {branch}").into())),
+                    );
+                }
+            }
+            _ => {}
+        }
+        overlay
+    }
+
+    /// `ref_names` of the commit `sha` as the chips show them, with what the
+    /// running commands delete, move or check out already applied.
+    fn shown_ref_names(&self, sha: Oid, ref_names: &[SharedString]) -> Vec<SharedString> {
+        if self.ref_overlays.is_empty() {
+            return ref_names.to_vec();
+        }
+        let mut shown: Vec<SharedString> = ref_names
+            .iter()
+            .filter(|name| {
+                !self
+                    .ref_overlays
+                    .iter()
+                    .any(|overlay| overlay.hidden.contains(name))
+            })
+            .cloned()
+            .collect();
+        for overlay in &self.ref_overlays {
+            for (added_sha, name) in &overlay.added {
+                if *added_sha == sha && !shown.contains(name) {
+                    // The checked-out branch comes first, as git lists it.
+                    if name.starts_with("HEAD") {
+                        shown.insert(0, name.clone());
+                    } else {
+                        shown.push(name.clone());
+                    }
+                }
+            }
+        }
+        shown
+    }
+
+    /// The strip under the search bar while git commands run.
+    fn render_running_git_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.running_git_actions.is_empty() {
+            return None;
+        }
+        let labels = self
+            .running_git_actions
+            .values()
+            .map(|label| label.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(
+            h_flex()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    Icon::new(IconName::ArrowCircle)
+                        .size(IconSize::Small)
+                        .color(Color::Muted)
+                        .with_rotate_animation(2),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new(format!("Running {labels}…"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Runs a git command in a terminal task, for a project whose repository
+    /// is on another machine.
     fn run_git_task(
         &mut self,
         label: String,
@@ -6579,7 +6984,7 @@ impl GitGraph {
         self.schedule_git_task(TaskSourceKind::UserInput, resolved_task, window, cx);
     }
 
-    fn confirm_and_run_git_in_terminal(
+    fn confirm_and_run_git(
         &mut self,
         message: String,
         detail: &'static str,
@@ -6600,7 +7005,7 @@ impl GitGraph {
                 return;
             }
             this.update_in(cx, |this, window, cx| {
-                this.run_git_in_terminal(args, window, cx);
+                this.run_git(args, window, cx);
             })
             .log_err();
         })
@@ -6696,7 +7101,7 @@ impl GitGraph {
             ),
             ("GIT_EDITOR".to_string(), "true".to_string()),
         ]);
-        self.run_git_script_in_terminal(label, &script, vec![base], env, window, cx);
+        self.run_git_script(label, &script, vec![base], env, window, cx);
     }
 
     fn confirm_then(
@@ -6824,7 +7229,7 @@ impl GitGraph {
             return;
         };
         if commits.len() == 1 {
-            self.run_git_in_terminal(
+            self.run_git(
                 vec![
                     "commit".to_string(),
                     "--amend".to_string(),
@@ -6844,7 +7249,7 @@ impl GitGraph {
             window,
             cx,
             move |this, window, cx| {
-                this.run_git_script_in_terminal(
+                this.run_git_script(
                     format!("Fixup commit {short_sha}"),
                     r#"git commit -q --fixup="$1" && GIT_SEQUENCE_EDITOR=true git rebase -i --autostash --autosquash "$2""#,
                     vec![sha.to_string(), base],
@@ -6927,7 +7332,7 @@ impl GitGraph {
                 "HEAD@{1}".to_string(),
             ),
         };
-        self.confirm_and_run_git_in_terminal(
+        self.confirm_and_run_git(
             message,
             "This undoes the last commit, amend, reset, rebase, merge or pull, using the reflog. Uncommitted changes are kept; if they touch files that would change, git refuses and nothing moves.",
             "Undo",
@@ -6959,7 +7364,7 @@ impl GitGraph {
         let label = format!("Restore {file_name} to {revision_label}");
         let args = vec![repo_path.as_unix_str().to_string(), revision];
         if !self.file_has_uncommitted_changes(&repo_path, cx) {
-            self.run_git_script_in_terminal(
+            self.run_git_script(
                 label,
                 RESTORE_FILE_SCRIPT,
                 args,
@@ -6976,7 +7381,7 @@ impl GitGraph {
             window,
             cx,
             move |this, window, cx| {
-                this.run_git_script_in_terminal(
+                this.run_git_script(
                     label,
                     RESTORE_FILE_SCRIPT,
                     args,
@@ -7001,7 +7406,7 @@ impl GitGraph {
             .file_name()
             .map(|name| name.to_string())
             .unwrap_or_default();
-        self.run_git_script_in_terminal(
+        self.run_git_script(
             format!("Undo {} changes to {file_name}", sha.display_short()),
             UNDO_FILE_CHANGES_SCRIPT,
             vec![repo_path.as_unix_str().to_string(), sha.to_string()],
@@ -7043,7 +7448,7 @@ impl GitGraph {
             .file_name()
             .map(|name| name.to_string())
             .unwrap_or_default();
-        self.run_git_script_in_terminal(
+        self.run_git_script(
             format!("Remove {file_name} from the last commit"),
             REMOVE_FILE_FROM_HEAD_SCRIPT,
             vec![repo_path.as_unix_str().to_string()],
@@ -7300,10 +7705,14 @@ impl GitGraph {
             .into_iter()
             .collect();
 
-        let rewrite_blocker = self.linear_history_to(sha, cx).err();
-        let fixup_blocker = self.fixup_blocker(sha, cx);
-        let split_blocker = self.split_blocker(sha, cx);
-        let undo_commit_blocker = self.rewrite_blocker().or_else(|| {
+        // Every entry here moves HEAD or rewrites history, and only one such
+        // command runs at a time.
+        let history_blocker = self.history_action_blocker();
+        let can_reword = can_reword && history_blocker.is_none();
+        let rewrite_blocker = history_blocker.or(self.linear_history_to(sha, cx).err());
+        let fixup_blocker = history_blocker.or(self.fixup_blocker(sha, cx));
+        let split_blocker = history_blocker.or(self.split_blocker(sha, cx));
+        let undo_commit_blocker = history_blocker.or(self.rewrite_blocker()).or_else(|| {
             commit
                 .data
                 .parents
@@ -7319,26 +7728,27 @@ impl GitGraph {
                 let Some(git_graph) = weak_git_graph.upgrade() else {
                     return menu;
                 };
-                let run = |args: Vec<&str>| {
+                let run_handler = |args: Vec<&str>| {
                     let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
                     window.handler_for(&git_graph, move |this, window, cx| {
-                        this.run_git_in_terminal(args.clone(), window, cx);
+                        this.run_git(args.clone(), window, cx);
                     })
+                };
+                let run = |label: SharedString, args: Vec<&str>| {
+                    blockable_entry(label, history_blocker, run_handler(args))
                 };
 
                 for local_name in &checkout_targets {
-                    menu = menu.entry(
-                        format!("Checkout {local_name}"),
-                        None,
-                        run(vec!["switch", local_name]),
-                    );
+                    menu = menu.item(run(
+                        format!("Checkout {local_name}").into(),
+                        vec!["switch", local_name],
+                    ));
                 }
                 menu = menu
-                    .entry(
-                        "Checkout Commit (Detached HEAD)",
-                        None,
-                        run(vec!["switch", "--detach", &sha_string]),
-                    )
+                    .item(run(
+                        "Checkout Commit (Detached HEAD)".into(),
+                        vec!["switch", "--detach", &sha_string],
+                    ))
                     .entry("Create Branch Here…", None, {
                         let repository = repository.clone();
                         move |window, cx| {
@@ -7360,28 +7770,24 @@ impl GitGraph {
                     menu = menu.separator();
                     if let Some(current_branch) = &current_branch {
                         menu = menu
-                            .entry(
-                                format!("Merge {target} into {current_branch}"),
-                                None,
-                                run(vec!["merge", "--no-edit", &target]),
-                            )
-                            .entry(
-                                format!("Rebase {current_branch} onto {target}"),
-                                None,
-                                run(vec!["rebase", &target]),
-                            );
+                            .item(run(
+                                format!("Merge {target} into {current_branch}").into(),
+                                vec!["merge", "--no-edit", &target],
+                            ))
+                            .item(run(
+                                format!("Rebase {current_branch} onto {target}").into(),
+                                vec!["rebase", &target],
+                            ));
                     }
                     menu = menu
-                        .entry(
-                            "Cherry-pick Commit",
-                            None,
-                            run(vec!["cherry-pick", &sha_string]),
-                        )
-                        .entry(
-                            "Revert Commit",
-                            None,
-                            run(vec!["revert", "--no-edit", &sha_string]),
-                        );
+                        .item(run(
+                            "Cherry-pick Commit".into(),
+                            vec!["cherry-pick", &sha_string],
+                        ))
+                        .item(run(
+                            "Revert Commit".into(),
+                            vec!["revert", "--no-edit", &sha_string],
+                        ));
                 } else {
                     menu = menu
                         .separator()
@@ -7395,11 +7801,10 @@ impl GitGraph {
                                     },
                                 )),
                         )
-                        .entry(
-                            "Revert Commit",
-                            None,
-                            run(vec!["revert", "--no-edit", &sha_string]),
-                        );
+                        .item(run(
+                            "Revert Commit".into(),
+                            vec!["revert", "--no-edit", &sha_string],
+                        ));
                 }
 
                 let handler = |f: fn(&mut GitGraph, Oid, &mut Window, &mut Context<GitGraph>)| {
@@ -7432,7 +7837,7 @@ impl GitGraph {
                         .item(blockable_entry(
                             "Undo Commit (Keep Changes)",
                             undo_commit_blocker,
-                            run(vec!["reset", "--soft", "HEAD^"]),
+                            run_handler(vec!["reset", "--soft", "HEAD^"]),
                         ))
                         .entry(
                             match &current_branch {
@@ -7453,14 +7858,13 @@ impl GitGraph {
                         ("Bisect: Mark as Bad", "bad"),
                         ("Bisect: Skip", "skip"),
                     ] {
-                        menu = menu.entry(label, None, run(vec!["bisect", verb, &sha_string]));
+                        menu = menu.item(run(label.into(), vec!["bisect", verb, &sha_string]));
                     }
                 } else if !is_head_commit {
-                    menu = menu.separator().entry(
-                        "Bisect from Here (This Good, HEAD Bad)",
-                        None,
-                        run(vec!["bisect", "start", "HEAD", &sha_string]),
-                    );
+                    menu = menu.separator().item(run(
+                        "Bisect from Here (This Good, HEAD Bad)".into(),
+                        vec!["bisect", "start", "HEAD", &sha_string],
+                    ));
                 }
 
                 if let Some(current_branch) = current_branch.clone() {
@@ -7475,13 +7879,13 @@ impl GitGraph {
                             ] {
                                 let args =
                                     vec!["reset".to_string(), mode.to_string(), sha_string.clone()];
-                                submenu = submenu.entry(
+                                submenu = submenu.item(blockable_entry(
                                     label,
-                                    None,
+                                    history_blocker,
                                     window.handler_for(&git_graph, move |this, window, cx| {
-                                        this.run_git_in_terminal(args.clone(), window, cx);
+                                        this.run_git(args.clone(), window, cx);
                                     }),
-                                );
+                                ));
                             }
                             let args = vec![
                                 "reset".to_string(),
@@ -7489,11 +7893,11 @@ impl GitGraph {
                                 sha_string.clone(),
                             ];
                             let message = format!("Hard reset {current_branch} to {short_sha}?");
-                            submenu.entry(
+                            submenu.item(blockable_entry(
                                 "Hard (discard all changes)…",
-                                None,
+                                history_blocker,
                                 window.handler_for(&git_graph, move |this, window, cx| {
-                                    this.confirm_and_run_git_in_terminal(
+                                    this.confirm_and_run_git(
                                         message.clone(),
                                         HARD_RESET_WARNING,
                                         "Hard Reset",
@@ -7502,7 +7906,7 @@ impl GitGraph {
                                         cx,
                                     );
                                 }),
-                            )
+                            ))
                         },
                     );
                 }
@@ -7750,23 +8154,38 @@ impl GitGraph {
             &["Remove", "Cancel"],
             cx,
         );
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
-                return anyhow::Ok(());
+                return;
             }
-            repository
-                .update(cx, |repository, _| {
-                    repository.remove_worktree(worktree.path, true)
+            let key = format!("worktree remove {}", worktree.path.display());
+            let Some((overlay_id, removal)) = this
+                .update(cx, |this, cx| {
+                    let overlay = RefOverlay {
+                        hidden_worktrees: vec![worktree.path.clone()],
+                        ..RefOverlay::default()
+                    };
+                    let label = format!("git worktree remove {}", worktree.name).into();
+                    let overlay_id = this.begin_git_action(key.clone(), label, overlay, cx)?;
+                    let removal = repository.update(cx, |repository, _| {
+                        repository.remove_worktree(worktree.path.clone(), true)
+                    });
+                    Some((overlay_id, removal))
                 })
-                .await??;
-            anyhow::Ok(())
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            let result = removal
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("the git job was canceled")));
+            this.update(cx, |this, cx| {
+                this.end_git_action(&key, overlay_id, result, cx);
+            })
+            .ok();
         })
-        .detach_and_prompt_err(
-            "Failed to remove the worktree",
-            window,
-            cx,
-            |error, _, _| Some(format!("{error:#}")),
-        );
+        .detach();
     }
 
     /// Deletes a local branch through the repository rather than a terminal
@@ -7782,13 +8201,28 @@ impl GitGraph {
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
+        let key = format!("branch delete {branch_name}");
+        let overlay = RefOverlay {
+            hidden: vec![branch_name.clone().into()],
+            ..RefOverlay::default()
+        };
+        let label = format!("git branch -d {branch_name}").into();
+        let Some(overlay_id) = self.begin_git_action(key.clone(), label, overlay, cx) else {
+            return;
+        };
         let delete = repository.update(cx, |repository, _| {
             repository.delete_branch(false, branch_name, force)
         });
-        cx.spawn(async move |_, _| delete.await?)
-            .detach_and_prompt_err("Failed to delete branch", window, cx, |error, _, _| {
-                Some(format!("{error:#}"))
-            });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = delete
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("the git job was canceled")));
+            this.update(cx, |this, cx| {
+                this.end_git_action(&key, overlay_id, result, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn remove_worktree_and_delete_branch(
@@ -7813,28 +8247,46 @@ impl GitGraph {
             &["Delete", "Cancel"],
             cx,
         );
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
-                return anyhow::Ok(());
+                return;
             }
-            repository
-                .update(cx, |repository, _| {
-                    repository.remove_worktree(worktree_path, true)
+            let key = format!("worktree remove {}", worktree_path.display());
+            let Some(overlay_id) = this
+                .update(cx, |this, cx| {
+                    let overlay = RefOverlay {
+                        hidden: vec![branch_name.clone().into()],
+                        hidden_worktrees: vec![worktree_path.clone()],
+                        ..RefOverlay::default()
+                    };
+                    let label = format!("git worktree remove and git branch -D {branch_name}");
+                    this.begin_git_action(key.clone(), label.into(), overlay, cx)
                 })
-                .await??;
-            repository
-                .update(cx, |repository, _| {
-                    repository.delete_branch(false, branch_name, true)
-                })
-                .await??;
-            anyhow::Ok(())
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            let result = async {
+                repository
+                    .update(cx, |repository, _| {
+                        repository.remove_worktree(worktree_path, true)
+                    })
+                    .await??;
+                repository
+                    .update(cx, |repository, _| {
+                        repository.delete_branch(false, branch_name, true)
+                    })
+                    .await??;
+                anyhow::Ok(())
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.end_git_action(&key, overlay_id, result, cx);
+            })
+            .ok();
         })
-        .detach_and_prompt_err(
-            "Failed to remove the worktree and delete its branch",
-            window,
-            cx,
-            |error, _, _| Some(format!("{error:#}")),
-        );
+        .detach();
     }
 
     /// Branch and tag management for the ref chip `decoration`: rename, delete,
@@ -7904,28 +8356,45 @@ impl GitGraph {
         };
         let weak_git_graph = cx.weak_entity();
         let workspace = self.workspace.clone();
+        let running = self.running_git_action_keys();
 
         Some(Box::new(
             move |mut menu: ContextMenu, window: &mut Window| {
                 let Some(git_graph) = weak_git_graph.upgrade() else {
                     return menu;
                 };
-                let run = |args: Vec<String>| {
-                    window.handler_for(&git_graph, move |this, window, cx| {
-                        this.run_git_in_terminal(args.clone(), window, cx);
-                    })
+                let blocker = |args: &[String]| {
+                    running
+                        .contains(&git_action_key(args))
+                        .then_some(GIT_ACTION_RUNNING)
                 };
-                let confirm = |message: String, detail: &'static str, args: Vec<String>| {
-                    window.handler_for(&git_graph, move |this, window, cx| {
-                        this.confirm_and_run_git_in_terminal(
-                            message.clone(),
-                            detail,
-                            "Delete",
-                            args.clone(),
-                            window,
-                            cx,
-                        );
-                    })
+                let run = |label: SharedString, args: Vec<String>| {
+                    blockable_entry(
+                        label,
+                        blocker(&args),
+                        window.handler_for(&git_graph, move |this, window, cx| {
+                            this.run_git(args.clone(), window, cx);
+                        }),
+                    )
+                };
+                let confirm = |label: SharedString,
+                               message: String,
+                               detail: &'static str,
+                               args: Vec<String>| {
+                    blockable_entry(
+                        label,
+                        blocker(&args),
+                        window.handler_for(&git_graph, move |this, window, cx| {
+                            this.confirm_and_run_git(
+                                message.clone(),
+                                detail,
+                                "Delete",
+                                args.clone(),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                 };
                 let strings = |args: &[&str]| -> Vec<String> {
                     args.iter().map(|arg| arg.to_string()).collect()
@@ -7935,31 +8404,24 @@ impl GitGraph {
                     RefKind::Tag(tag) => {
                         let tag_ref = format!("refs/tags/{tag}");
                         for remote in &remotes {
-                            menu = menu.entry(
-                                format!("Push Tag to {remote}"),
-                                None,
-                                run(strings(&["push", remote, &tag_ref])),
-                            );
+                            menu = menu.item(run(
+                                format!("Push Tag to {remote}").into(),
+                                strings(&["push", remote, &tag_ref]),
+                            ));
                         }
-                        menu = menu.entry(
-                            "Delete Tag…",
-                            None,
-                            confirm(
-                                format!("Delete tag {tag}?"),
-                                LOCAL_TAG_DELETE_DETAIL,
-                                strings(&["tag", "-d", &tag]),
-                            ),
-                        );
+                        menu = menu.item(confirm(
+                            "Delete Tag…".into(),
+                            format!("Delete tag {tag}?"),
+                            LOCAL_TAG_DELETE_DETAIL,
+                            strings(&["tag", "-d", &tag]),
+                        ));
                         for remote in &remotes {
-                            menu = menu.entry(
-                                format!("Delete Tag from {remote}…"),
-                                None,
-                                confirm(
-                                    format!("Delete tag {tag} from {remote}?"),
-                                    REMOTE_DELETE_DETAIL,
-                                    strings(&["push", remote, "--delete", &tag_ref]),
-                                ),
-                            );
+                            menu = menu.item(confirm(
+                                format!("Delete Tag from {remote}…").into(),
+                                format!("Delete tag {tag} from {remote}?"),
+                                REMOTE_DELETE_DETAIL,
+                                strings(&["push", remote, "--delete", &tag_ref]),
+                            ));
                         }
                     }
                     RefKind::LocalBranch { name, upstream } => {
@@ -7980,11 +8442,10 @@ impl GitGraph {
                             }
                         });
                         for remote in &remotes {
-                            menu = menu.entry(
-                                format!("Push to {remote}"),
-                                None,
-                                run(strings(&["push", "-u", remote, &name])),
-                            );
+                            menu = menu.item(run(
+                                format!("Push to {remote}").into(),
+                                strings(&["push", "-u", remote, &name]),
+                            ));
                         }
                         for remote in &remotes {
                             let remote_branch = format!("{remote}/{name}");
@@ -7993,15 +8454,14 @@ impl GitGraph {
                             if already_tracking || !remote_branch_names.contains(&remote_branch) {
                                 continue;
                             }
-                            menu = menu.entry(
-                                format!("Set Upstream to {remote_branch}"),
-                                None,
-                                run(strings(&[
+                            menu = menu.item(run(
+                                format!("Set Upstream to {remote_branch}").into(),
+                                strings(&[
                                     "branch",
                                     &format!("--set-upstream-to={remote_branch}"),
                                     &name,
-                                ])),
-                            );
+                                ]),
+                            ));
                         }
                         if let Some(deletion) = branch_deletion {
                             menu = Self::add_branch_deletion_entries(
@@ -8010,15 +8470,12 @@ impl GitGraph {
                         }
                     }
                     RefKind::RemoteBranch { remote, name } => {
-                        menu = menu.entry(
-                            format!("Delete {name} from {remote}…"),
-                            None,
-                            confirm(
-                                format!("Delete branch {name} from {remote}?"),
-                                REMOTE_DELETE_DETAIL,
-                                strings(&["push", &remote, "--delete", &name]),
-                            ),
-                        );
+                        menu = menu.item(confirm(
+                            format!("Delete {name} from {remote}…").into(),
+                            format!("Delete branch {name} from {remote}?"),
+                            REMOTE_DELETE_DETAIL,
+                            strings(&["push", &remote, "--delete", &name]),
+                        ));
                     }
                 }
                 menu
@@ -8084,11 +8541,25 @@ impl GitGraph {
         let is_current = current_branch.as_deref() == Some(dragged.as_str());
 
         let git_graph = cx.entity();
+        let running = self.running_git_action_keys();
         let context_menu = ContextMenu::build(window, cx, move |mut menu, window, _| {
-            let run = |args: Vec<String>| {
-                window.handler_for(&git_graph, move |this, window, cx| {
-                    this.run_git_in_terminal(args.clone(), window, cx);
+            let blocker = |args: &[String]| {
+                running.contains(&git_action_key(args)).then(|| {
+                    if git_action_key(args) == HISTORY_GIT_ACTION {
+                        HISTORY_ACTION_RUNNING
+                    } else {
+                        GIT_ACTION_RUNNING
+                    }
                 })
+            };
+            let run = |label: SharedString, args: Vec<String>| {
+                blockable_entry(
+                    label,
+                    blocker(&args),
+                    window.handler_for(&git_graph, move |this, window, cx| {
+                        this.run_git(args.clone(), window, cx);
+                    }),
+                )
             };
             let strings =
                 |args: &[&str]| -> Vec<String> { args.iter().map(|arg| arg.to_string()).collect() };
@@ -8098,26 +8569,24 @@ impl GitGraph {
                 && target_is_head
                 && !is_current
             {
-                menu = menu.entry(
-                    format!("Merge {dragged} into {current_branch}"),
-                    None,
-                    run(strings(&["merge", "--no-edit", &dragged])),
-                );
+                menu = menu.item(run(
+                    format!("Merge {dragged} into {current_branch}").into(),
+                    strings(&["merge", "--no-edit", &dragged]),
+                ));
             }
             if !dragged_is_remote {
-                menu = menu.entry(
-                    format!("Rebase {dragged} onto {target_label}"),
-                    None,
-                    run(strings(&["rebase", &sha, &dragged])),
-                );
+                menu = menu.item(run(
+                    format!("Rebase {dragged} onto {target_label}").into(),
+                    strings(&["rebase", &sha, &dragged]),
+                ));
                 if is_current {
                     let message = format!("Hard reset {dragged} to {short_sha}?");
                     let args = strings(&["reset", "--hard", &sha]);
-                    menu = menu.entry(
+                    menu = menu.item(blockable_entry(
                         format!("Reset {dragged} to Here…"),
-                        None,
+                        blocker(&args),
                         window.handler_for(&git_graph, move |this, window, cx| {
-                            this.confirm_and_run_git_in_terminal(
+                            this.confirm_and_run_git(
                                 message.clone(),
                                 HARD_RESET_WARNING,
                                 "Hard Reset",
@@ -8126,13 +8595,12 @@ impl GitGraph {
                                 cx,
                             );
                         }),
-                    );
+                    ));
                 } else {
-                    menu = menu.entry(
-                        format!("Move {dragged} Here"),
-                        None,
-                        run(strings(&["branch", "-f", &dragged, &sha])),
-                    );
+                    menu = menu.item(run(
+                        format!("Move {dragged} Here").into(),
+                        strings(&["branch", "-f", &dragged, &sha]),
+                    ));
                 }
             }
             menu
@@ -8227,7 +8695,7 @@ impl GitGraph {
 
         let full_sha: SharedString = commit_entry.data.sha.to_string().into();
         let short_sha: SharedString = full_sha.chars().take(7).collect::<String>().into();
-        let ref_names = commit_entry.data.ref_names.clone();
+        let ref_names = self.shown_ref_names(commit_entry.data.sha, &commit_entry.data.ref_names);
         let commit_worktrees = self
             .worktrees_by_commit(cx)
             .remove(&commit_entry.data.sha)
@@ -9245,7 +9713,8 @@ impl GitGraph {
             let stash = stashes_by_commit.remove(&commit.data.sha);
             // The uncommitted row has no refs of its own: the checked-out branch
             // stays on the commit it points at, grouped with its remotes there.
-            let ref_badges = Self::ref_badges(&commit.data.ref_names, &known_remotes);
+            let ref_names = self.shown_ref_names(commit.data.sha, &commit.data.ref_names);
+            let ref_badges = Self::ref_badges(&ref_names, &known_remotes);
             if ref_badges.is_empty() && worktrees.is_empty() && stash.is_none() {
                 continue;
             }
@@ -10174,6 +10643,7 @@ impl Render for GitGraph {
                 v_flex()
                     .size_full()
                     .child(self.render_search_bar(cx))
+                    .children(self.render_running_git_actions(cx))
                     .children(self.render_operation_in_progress_banner(cx))
                     // Without a minimum of zero a flex item is at least as tall as its content, so
                     // a long list of uncommitted changes grew the graph past the window and left
@@ -13114,6 +13584,272 @@ mod tests {
                 SharedString::from("tag: v1.0.0"),
             ]]
         );
+    }
+
+    /// A graph on `/project` whose one commit has `ref_names`, with the tag
+    /// `v1` known to the fake repository so `git tag -d v1` can delete it.
+    async fn background_git_graph<'a>(
+        cx: &'a mut TestAppContext,
+        ref_names: &[&str],
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Project>,
+        Entity<GitGraph>,
+        Oid,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        let head = Oid::from_bytes(&[7; 20]).unwrap();
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![Arc::new(InitialGraphCommitData {
+                sha: head,
+                parents: smallvec![],
+                ref_names: ref_names
+                    .iter()
+                    .map(|name| SharedString::from(*name))
+                    .collect(),
+            })],
+        );
+        fs.with_git_state(Path::new("/project/.git"), true, |state| {
+            state
+                .refs
+                .insert("refs/tags/v1".to_string(), head.to_string());
+        })
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace_weak,
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        (fs, project, git_graph, head, cx)
+    }
+
+    fn graph_ref_names(
+        git_graph: &Entity<GitGraph>,
+        cx: &gpui::VisualTestContext,
+    ) -> Vec<Vec<SharedString>> {
+        git_graph.read_with(cx, |graph, _| {
+            graph
+                .graph_data
+                .commits
+                .iter()
+                .map(|commit| commit.data.ref_names.clone())
+                .collect()
+        })
+    }
+
+    fn graph_commands(fs: &FakeFs) -> Vec<Vec<String>> {
+        fs.with_git_state(Path::new("/project/.git"), false, |state| {
+            state
+                .graph_commands
+                .iter()
+                .map(|(args, _)| args.clone())
+                .collect()
+        })
+        .unwrap()
+    }
+
+    fn graph_data_loads(fs: &FakeFs) -> usize {
+        fs.with_git_state(Path::new("/project/.git"), false, |state| {
+            state.graph_data_loads
+        })
+        .unwrap()
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn test_git_action_keys() {
+        assert_eq!(
+            git_action_key(&strings(&["tag", "-d", "v1"])),
+            "git tag -d v1"
+        );
+        assert_eq!(
+            git_action_key(&strings(&["push", "origin", "--delete", "feature"])),
+            "git push origin --delete feature"
+        );
+        // Everything that moves HEAD or rewrites history shares one key.
+        for args in [
+            &["merge", "feature"][..],
+            &["-c", "rebase.autoSquash=true", "rebase", "main"],
+            &["cherry-pick", "abc"],
+            &["reset", "--hard", "abc"],
+            &[GIT_SCRIPT_ALIAS],
+        ] {
+            assert_eq!(
+                git_action_key(&strings(args)),
+                HISTORY_GIT_ACTION,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_git_command_runs_without_terminal_and_reloads_graph_once(
+        cx: &mut TestAppContext,
+    ) {
+        let (fs, project, git_graph, head, cx) =
+            background_git_graph(cx, &["HEAD -> main", "tag: v1"]).await;
+        let task_inventory = project.read_with(&*cx, |project, cx| {
+            project
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .cloned()
+                .expect("project should have a task inventory")
+        });
+        assert_eq!(
+            graph_ref_names(&git_graph, cx),
+            vec![vec![
+                SharedString::from("HEAD -> main"),
+                SharedString::from("tag: v1")
+            ]]
+        );
+        let loads_before = graph_data_loads(&fs);
+
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![Arc::new(InitialGraphCommitData {
+                sha: head,
+                parents: smallvec![],
+                ref_names: vec!["HEAD -> main".into()],
+            })],
+        );
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.run_git(strings(&["tag", "-d", "v1"]), window, cx);
+            // The chip goes at once, before git is done.
+            assert_eq!(
+                graph.shown_ref_names(head, &["HEAD -> main".into(), "tag: v1".into()]),
+                vec![SharedString::from("HEAD -> main")]
+            );
+            assert!(graph.running_git_actions.contains_key("git tag -d v1"));
+            // A second click while it runs does nothing.
+            graph.run_git(strings(&["tag", "-d", "v1"]), window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(graph_commands(&fs), vec![strings(&["tag", "-d", "v1"])]);
+        assert!(
+            task_inventory
+                .read_with(&*cx, |inventory, _| inventory.last_scheduled_task(None))
+                .is_none(),
+            "no terminal task should be scheduled"
+        );
+        assert_eq!(
+            graph_data_loads(&fs) - loads_before,
+            1,
+            "the graph should be loaded again exactly once"
+        );
+        assert_eq!(
+            graph_ref_names(&git_graph, cx),
+            vec![vec![SharedString::from("HEAD -> main")]]
+        );
+        git_graph.read_with(&*cx, |graph, _| {
+            assert!(graph.running_git_actions.is_empty());
+            assert!(graph.ref_overlays.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_failed_git_command_rolls_the_chips_back(cx: &mut TestAppContext) {
+        let (fs, _project, git_graph, head, cx) =
+            background_git_graph(cx, &["HEAD -> main", "tag: v1"]).await;
+        fs.with_git_state(Path::new("/project/.git"), false, |state| {
+            state.simulated_graph_command_error =
+                Some("error: tag 'v1' is held by something".to_string());
+        })
+        .unwrap();
+        let refs: Vec<SharedString> = vec!["HEAD -> main".into(), "tag: v1".into()];
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.run_git(strings(&["tag", "-d", "v1"]), window, cx);
+            assert_eq!(
+                graph.shown_ref_names(head, &refs),
+                vec![SharedString::from("HEAD -> main")]
+            );
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.shown_ref_names(head, &refs), refs);
+            assert!(graph.ref_overlays.is_empty());
+            assert!(graph.running_git_actions.is_empty());
+            assert_eq!(graph.operation_in_progress, None);
+        });
+        assert_eq!(
+            graph_ref_names(&git_graph, cx),
+            vec![refs.clone()],
+            "the tag git kept should still be in the graph"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_history_command_blocks_others_and_conflicts_show_the_banner(
+        cx: &mut TestAppContext,
+    ) {
+        let (fs, _project, git_graph, _head, cx) =
+            background_git_graph(cx, &["HEAD -> main", "feature"]).await;
+        fs.with_git_state(Path::new("/project/.git"), false, |state| {
+            state.simulated_graph_command_error = Some(
+                "CONFLICT (content): Merge conflict in file.txt\nAutomatic merge failed"
+                    .to_string(),
+            );
+        })
+        .unwrap();
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            assert_eq!(graph.history_action_blocker(), None);
+            graph.run_git(strings(&["merge", "feature"]), window, cx);
+            // While the merge runs, every entry that moves HEAD is disabled
+            // with this reason, and running one anyway does nothing.
+            assert_eq!(graph.history_action_blocker(), Some(HISTORY_ACTION_RUNNING));
+            graph.run_git(strings(&["rebase", "feature"]), window, cx);
+        });
+        // Git stops the merge on the conflict and leaves MERGE_HEAD behind.
+        fs.insert_file("/project/.git/MERGE_HEAD", b"feature\n".to_vec())
+            .await;
+        cx.run_until_parked();
+
+        assert_eq!(graph_commands(&fs), vec![strings(&["merge", "feature"])]);
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(
+                graph.operation_in_progress,
+                Some(OperationInProgress::Merge)
+            );
+            assert_eq!(graph.history_action_blocker(), None);
+            assert!(graph.running_git_actions.is_empty());
+        });
     }
 
     #[gpui::test]

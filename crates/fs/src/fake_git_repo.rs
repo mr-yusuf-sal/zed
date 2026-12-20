@@ -89,6 +89,13 @@ pub struct FakeGitRepositoryState {
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
+    /// The arguments and environment of every `run_graph_command` call.
+    pub graph_commands: Vec<(Vec<String>, HashMap<String, String>)>,
+    /// When set, `run_graph_command` fails with this as git's stderr.
+    pub simulated_graph_command_error: Option<String>,
+    /// How many times `initial_graph_data` was called, that is how many times
+    /// a graph was loaded with `git log`.
+    pub graph_data_loads: usize,
 }
 
 impl FakeGitRepositoryState {
@@ -121,6 +128,9 @@ impl FakeGitRepositoryState {
             stash_entries: Default::default(),
             fetches: Arc::default(),
             commit_template: None,
+            graph_commands: Vec::new(),
+            simulated_graph_command_error: None,
+            graph_data_loads: 0,
         }
     }
 }
@@ -1011,7 +1021,8 @@ impl GitRepository for FakeGitRepository {
             } else {
                 self.find_worktree_entry_dir_by_path(&path)
                     .await
-                    .with_context(|| format!("no worktree found at path: {}", path.display()))?
+                    // What git says for a path it has no worktree for.
+                    .with_context(|| format!("fatal: '{}' is not a working tree", path.display()))?
             };
 
             // Remove the worktree checkout directory if it still exists.
@@ -1638,6 +1649,7 @@ impl GitRepository for FakeGitRepository {
         async move {
             let (graph_commits, simulated_error) =
                 fs.with_git_state(&dot_git_path, false, |state| {
+                    state.graph_data_loads += 1;
                     (
                         state.graph_commits.clone(),
                         state.simulated_graph_error.clone(),
@@ -1750,6 +1762,61 @@ impl GitRepository for FakeGitRepository {
 
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>> {
         async { Ok(()) }.boxed()
+    }
+
+    fn run_graph_command(
+        &self,
+        args: Vec<String>,
+        env: HashMap<String, String>,
+        _askpass: Option<AskPassDelegate>,
+        _project_env: Arc<HashMap<String, String>>,
+        _cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
+        self.with_state_async(true, move |state| {
+            state.graph_commands.push((args.clone(), env));
+            if let Some(stderr) = state.simulated_graph_command_error.clone() {
+                bail!("{stderr}");
+            }
+            // The few commands tests rely on change the fake state like git would.
+            match args
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["tag", "-d", tag] => {
+                    state
+                        .refs
+                        .remove(&format!("refs/tags/{tag}"))
+                        .with_context(|| format!("error: tag '{tag}' not found."))?;
+                }
+                ["branch", "-D" | "-d", branch] => {
+                    anyhow::ensure!(
+                        state.branches.remove(*branch),
+                        "error: branch '{branch}' not found"
+                    );
+                }
+                _ => {}
+            }
+            Ok(git::repository::RemoteCommandOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+    }
+
+    fn tags_fingerprint(&self) -> BoxFuture<'_, Result<u64>> {
+        self.with_state_async(false, |state| {
+            let mut tags = state
+                .refs
+                .iter()
+                .filter(|(name, _)| name.starts_with("refs/tags/"))
+                .collect::<Vec<_>>();
+            tags.sort();
+            let mut hasher = collections::FxHasher::default();
+            std::hash::Hash::hash(&tags, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        })
     }
 
     fn set_trusted(&self, trusted: bool) {
