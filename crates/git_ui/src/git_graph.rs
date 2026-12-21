@@ -26,7 +26,7 @@ use git::{
     parse_git_remote_url,
     repository::{
         CommitData, CommitOptions, InitialGraphCommitData, LogOrder, LogSource, RepoPath,
-        ResetMode, SearchCommitArgs, UpstreamTracking,
+        ResetMode, SearchCommitArgs, UpstreamTracking, Worktree as GitWorktree,
     },
     stash::StashEntry,
     status::{FileStatus, StatusCode, TrackedStatus},
@@ -45,7 +45,7 @@ use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use picker::{Picker, PickerDelegate};
 use project::project_settings::ProjectSettings;
 use project::{
-    Fs, ProjectPath, TaskSourceKind,
+    Fs, ProjectPath, TaskSourceKind, Worktree,
     git_store::{
         CommitDataState, CommitDiff, CommitFile, GitGraphEvent, GitStore, GitStoreEvent,
         GraphDataResponse, Repository, RepositoryEvent, RepositoryId, StatusEntry,
@@ -79,7 +79,7 @@ use ui::{
     redistribute_hidden_widths, render_redistributable_columns_resize_handles, render_table_header,
     right_click_menu, table_row::TableRow,
 };
-use util::{ResultExt, debug_panic};
+use util::{ResultExt, debug_panic, paths::PathStyle};
 use workspace::{
     ItemNavHistory, ModalView, Workspace,
     item::{Item, ItemEvent, TabTooltipContent},
@@ -2068,6 +2068,28 @@ struct GraphWorktree {
     path: PathBuf,
 }
 
+/// "incapon-z1 (focus-z1)", or "back-wt (detached at 1a2b3c4)" for a worktree
+/// with no branch checked out. The main checkout goes by its folder's name,
+/// not `directory_name`'s "main worktree".
+fn worktree_label(
+    worktree: &GitWorktree,
+    name_anchor_path: Option<&Path>,
+    path_style: PathStyle,
+) -> SharedString {
+    let name = if worktree.is_main {
+        path_style
+            .file_name(&worktree.path)
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| worktree.path.display().to_string())
+    } else {
+        worktree.directory_name(name_anchor_path, path_style)
+    };
+    match worktree.branch_name() {
+        Some(branch_name) => format!("{name} ({branch_name})").into(),
+        None => format!("{name} (detached at {})", worktree.display_name()).into(),
+    }
+}
+
 /// What the chips show ahead of the repository while a git command that
 /// deletes, moves or checks out a ref runs: the reload that shows its real
 /// effect only comes after the command and a scan. Taken back when the
@@ -2267,6 +2289,43 @@ pub struct GitGraph {
     running_git_actions: BTreeMap<String, SharedString>,
     ref_overlays: Vec<RefOverlay>,
     next_ref_overlay_id: usize,
+    /// The repository's other worktrees by path, as last probed in the background.
+    worktree_probes: HashMap<PathBuf, WorktreeProbe>,
+    _worktree_probe_task: Option<Task<()>>,
+    /// Linked worktrees opened in the project, out of sight, so that the git store has a
+    /// repository to stage and commit in for each. The project only keeps a weak handle to an
+    /// invisible worktree, so they live as long as the graph holds them here.
+    opened_worktrees: HashMap<PathBuf, Entity<Worktree>>,
+    opening_worktrees: HashMap<PathBuf, Task<()>>,
+    /// A linked worktree picked in the repository menu before the git store had a repository
+    /// for it. The graph moves to that repository as soon as it appears.
+    pending_worktree_selection: Option<PathBuf>,
+}
+
+/// What the graph last found out, in the background, about one of the repository's other
+/// worktrees. Their working trees are outside the project, so nothing tells the graph when
+/// they change: they are probed again when the graph opens, when it switches repository and
+/// when the worktree list changes.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WorktreeProbe {
+    /// The folder is gone, which `git worktree list` calls prunable.
+    missing: bool,
+}
+
+/// What an entry of the repository menu switches the graph to.
+#[derive(Clone, Debug, PartialEq)]
+enum RepositoryMenuTarget {
+    Repository(RepositoryId),
+    /// A linked worktree the project has no repository for yet.
+    Worktree(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RepositoryMenuEntry {
+    target: RepositoryMenuTarget,
+    label: SharedString,
+    is_worktree: bool,
+    is_selected: bool,
 }
 
 impl GitGraph {
@@ -2465,6 +2524,7 @@ impl GitGraph {
             }
             GitStoreEvent::RepositoryAdded | GitStoreEvent::RepositoryRemoved(_) => {
                 this.follow_rescanned_repository(cx);
+                this.follow_pending_worktree_selection(cx);
             }
             _ => {}
         })
@@ -2610,9 +2670,15 @@ impl GitGraph {
             running_git_actions: BTreeMap::default(),
             ref_overlays: Vec::new(),
             next_ref_overlay_id: 0,
+            worktree_probes: HashMap::default(),
+            _worktree_probe_task: None,
+            opened_worktrees: HashMap::default(),
+            opening_worktrees: HashMap::default(),
+            pending_worktree_selection: None,
         };
 
         this.apply_saved_split_ratio(cx);
+        this.refresh_worktree_probes(cx);
         this.graph_data.uncommitted_parent = this.wanted_uncommitted_parent(cx);
         this.fetch_initial_graph_data(cx);
         this.refresh_operation_in_progress(cx);
@@ -2966,7 +3032,10 @@ impl GitGraph {
             RepositoryEvent::GraphDataCleared => {
                 self.reload_after_ref_change(cx);
             }
-            RepositoryEvent::GitWorktreeListChanged => cx.notify(),
+            RepositoryEvent::GitWorktreeListChanged => {
+                self.refresh_worktree_probes(cx);
+                cx.notify();
+            }
             RepositoryEvent::GraphEvent(_, _) => {}
             _ => {}
         }
@@ -4422,6 +4491,7 @@ impl GitGraph {
             });
             self.invalidate_state(cx);
             self.reload_remote_names(cx);
+            self.refresh_worktree_probes(cx);
         }
     }
 
@@ -5223,6 +5293,7 @@ impl GitGraph {
     /// its branches: a branch filter or commit sha names something in the
     /// previous repository.
     fn select_repository(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
+        self.pending_worktree_selection = None;
         if repo_id == self.repo_id {
             return;
         }
@@ -5241,24 +5312,24 @@ impl GitGraph {
         self.remember_selection(cx);
     }
 
-    /// A dropdown that switches the graph between the project's repositories,
-    /// shown only when the project has more than one. File history belongs to
-    /// the repository containing the file, so it gets no dropdown.
+    /// A dropdown that switches the graph between the project's repositories
+    /// and their linked worktrees, shown only when there is more than one to
+    /// pick from. File history belongs to the repository containing the file,
+    /// so it gets no dropdown.
     fn render_repository_filter(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if matches!(self.log_source, LogSource::Path(_)) {
             return None;
         }
-        let git_store = self.git_store.read(cx);
-        if git_store.repositories().len() < 2 {
+        if self.repository_menu_entries(cx).len() < 2 {
             return None;
         }
-        let label = git_store
+        let label = self
+            .git_store
+            .read(cx)
             .repositories()
             .get(&self.repo_id)
             .map(|repository| repository.read(cx).display_name())
             .unwrap_or_else(|| "Repository".into());
-        let git_store = self.git_store.downgrade();
-        let selected_repo_id = self.repo_id;
         let git_graph = cx.weak_entity();
 
         Some(
@@ -5276,62 +5347,285 @@ impl GitGraph {
                                 .color(Color::Muted),
                         )
                         .label_size(LabelSize::Small),
-                    Tooltip::text("Show the history of another repository in the project"),
+                    Tooltip::text(
+                        "Show the history of another repository or worktree in the project",
+                    ),
                 )
                 .anchor(Anchor::TopRight)
                 .menu(move |window, cx| {
+                    let entries = git_graph.upgrade()?.read(cx).repository_menu_entries(cx);
                     let git_graph = git_graph.clone();
-                    let git_store = git_store.upgrade()?;
-                    let mut repositories = git_store
-                        .read(cx)
-                        .repositories()
-                        .iter()
-                        .map(|(repo_id, repository)| {
-                            let repository = repository.read(cx);
-                            (
-                                *repo_id,
-                                repository.display_name(),
-                                repository.work_directory_abs_path.clone(),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    repositories.sort_by(|(_, _, left), (_, _, right)| left.cmp(right));
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        for (repo_id, name, path) in &repositories {
-                            // Nested repositories often share a folder name
-                            // (`frontend/app`, `backend/app`), so those are
-                            // told apart by their full path.
-                            let label = if repositories
-                                .iter()
-                                .filter(|(_, other_name, _)| other_name == name)
-                                .count()
-                                > 1
-                            {
-                                path.to_string_lossy().to_string()
-                            } else {
-                                name.to_string()
-                            };
+                        for entry in &entries {
                             let git_graph = git_graph.clone();
-                            let repo_id = *repo_id;
-                            menu = menu.toggleable_entry(
-                                label,
-                                repo_id == selected_repo_id,
-                                IconPosition::Start,
-                                None,
-                                move |_: &mut Window, cx: &mut App| {
+                            let target = entry.target.clone();
+                            let mut item = ContextMenuEntry::new(entry.label.clone())
+                                .toggleable(IconPosition::Start, entry.is_selected)
+                                .handler(move |_: &mut Window, cx: &mut App| {
                                     git_graph
                                         .update(cx, |this, cx| {
-                                            this.select_repository(repo_id, cx);
+                                            this.select_repository_menu_target(target.clone(), cx);
                                         })
                                         .log_err();
-                                },
-                            );
+                                });
+                            if entry.is_worktree {
+                                item = item
+                                    .icon(IconName::GitWorktree)
+                                    .icon_color(Color::Muted)
+                                    .icon_position(IconPosition::Start);
+                            }
+                            menu = menu.item(item);
                         }
                         menu
                     }))
                 })
                 .into_any_element(),
         )
+    }
+
+    /// The repository menu: the project's repositories by path, each followed
+    /// by its linked worktrees whose folders still exist. A worktree the
+    /// project has a repository for, such as one picked before, is listed
+    /// under its main checkout rather than on its own.
+    fn repository_menu_entries(&self, cx: &App) -> Vec<RepositoryMenuEntry> {
+        struct Listed {
+            id: RepositoryId,
+            name: SharedString,
+            work_directory: Arc<Path>,
+            common_dir: Arc<Path>,
+            is_linked: bool,
+        }
+
+        let git_store = self.git_store.read(cx);
+        let mut repositories = git_store
+            .repositories()
+            .iter()
+            .map(|(repo_id, repository)| {
+                let repository = repository.read(cx);
+                Listed {
+                    id: *repo_id,
+                    name: repository.display_name(),
+                    work_directory: repository.work_directory_abs_path.clone(),
+                    common_dir: repository.common_dir_abs_path.clone(),
+                    is_linked: repository.is_linked_worktree(),
+                }
+            })
+            .collect::<Vec<_>>();
+        repositories.sort_by(|left, right| left.work_directory.cmp(&right.work_directory));
+        let selected_path = self.repo_work_directory.clone();
+        let repository_at = |path: &Path| {
+            repositories
+                .iter()
+                .find(|listed| listed.work_directory.as_ref() == path)
+                .map(|listed| listed.id)
+        };
+
+        let mut entries = Vec::new();
+        for listed in &repositories {
+            let listed_under_main = listed.is_linked
+                && repositories
+                    .iter()
+                    .any(|other| !other.is_linked && other.common_dir == listed.common_dir);
+            if listed_under_main {
+                continue;
+            }
+            // Nested repositories often share a folder name (`frontend/app`,
+            // `backend/app`), so those are told apart by their full path.
+            let label = if repositories
+                .iter()
+                .filter(|other| other.name == listed.name)
+                .count()
+                > 1
+            {
+                SharedString::from(listed.work_directory.to_string_lossy().to_string())
+            } else {
+                listed.name.clone()
+            };
+            entries.push(RepositoryMenuEntry {
+                target: RepositoryMenuTarget::Repository(listed.id),
+                label,
+                is_worktree: false,
+                is_selected: listed.id == self.repo_id,
+            });
+
+            let Some(repository) = git_store.repositories().get(&listed.id) else {
+                continue;
+            };
+            let repository = repository.read(cx);
+            let name_anchor_path = repository.main_worktree_abs_path();
+            let mut worktrees = repository
+                .linked_worktrees()
+                .iter()
+                .filter(|worktree| {
+                    !worktree.is_bare
+                        && worktree.path.as_path() != listed.work_directory.as_ref()
+                        && !self
+                            .worktree_probes
+                            .get(&worktree.path)
+                            .is_some_and(|probe| probe.missing)
+                })
+                .collect::<Vec<_>>();
+            worktrees.sort_by(|left, right| left.path.cmp(&right.path));
+            for worktree in worktrees {
+                let target = match repository_at(&worktree.path) {
+                    Some(repo_id) => RepositoryMenuTarget::Repository(repo_id),
+                    None => RepositoryMenuTarget::Worktree(worktree.path.clone()),
+                };
+                entries.push(RepositoryMenuEntry {
+                    target,
+                    label: worktree_label(worktree, name_anchor_path, repository.path_style),
+                    is_worktree: true,
+                    is_selected: selected_path
+                        .as_ref()
+                        .is_some_and(|selected| selected.as_ref() == worktree.path.as_path()),
+                });
+            }
+        }
+        entries
+    }
+
+    fn select_repository_menu_target(
+        &mut self,
+        target: RepositoryMenuTarget,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            RepositoryMenuTarget::Repository(repo_id) => self.select_repository(repo_id, cx),
+            RepositoryMenuTarget::Worktree(path) => self.select_worktree(path, cx),
+        }
+    }
+
+    fn repository_at(&self, path: &Path, cx: &App) -> Option<RepositoryId> {
+        self.git_store
+            .read(cx)
+            .repositories()
+            .iter()
+            .find(|(_, repository)| repository.read(cx).work_directory_abs_path.as_ref() == path)
+            .map(|(repo_id, _)| *repo_id)
+    }
+
+    /// Points the graph at a linked worktree, opening it in the project first
+    /// when the git store has no repository for it.
+    fn select_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(repo_id) = self.repository_at(&path, cx) {
+            self.select_repository(repo_id, cx);
+            return;
+        }
+        self.pending_worktree_selection = Some(path.clone());
+        self.open_worktree(path, cx);
+    }
+
+    fn follow_pending_worktree_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_id) = self
+            .pending_worktree_selection
+            .as_ref()
+            .and_then(|path| self.repository_at(path, cx))
+        else {
+            return;
+        };
+        self.select_repository(repo_id, cx);
+    }
+
+    /// Adds the linked worktree at `path` to the project as an invisible
+    /// worktree that still tracks git. Scanning it gives the git store a
+    /// repository for it, with the same staging, commits and file watching as
+    /// the project's own; invisible worktrees are not listed in the project
+    /// panel, searched, or subject to the trust prompt.
+    fn open_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.opened_worktrees.contains_key(&path) || self.opening_worktrees.contains_key(&path) {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let project = workspace.read(cx).project().clone();
+        // A worktree rooted at the path is reused. One that merely contains it,
+        // like the main checkout for a worktree under `.claude/worktrees`, is not:
+        // the git store only gives the nested checkout a repository of its own
+        // when it is the root of a worktree.
+        let existing = project
+            .read(cx)
+            .find_worktree(&path, cx)
+            .filter(|(_, relative_path)| relative_path.is_empty())
+            .map(|(worktree, _)| worktree);
+        if let Some(worktree) = existing {
+            self.opened_worktrees.insert(path, worktree);
+            return;
+        }
+        let roots = cx.default_global::<project::GitTrackedInvisibleRoots>();
+        if !roots.0.contains(&path) {
+            roots.0.push(path.clone());
+        }
+        let create = project.update(cx, |project, cx| project.create_worktree(&path, false, cx));
+        let task = cx.spawn({
+            let path = path.clone();
+            async move |this, cx| {
+                let result = create.await;
+                this.update(cx, |this, cx| {
+                    this.opening_worktrees.remove(&path);
+                    match result {
+                        Ok(worktree) => {
+                            this.opened_worktrees.insert(path, worktree);
+                            this.follow_pending_worktree_selection(cx);
+                        }
+                        Err(error) => {
+                            if this.pending_worktree_selection.as_ref() == Some(&path) {
+                                this.pending_worktree_selection = None;
+                            }
+                            let action = format!("Open worktree {}", path.display());
+                            match this.workspace.upgrade() {
+                                Some(workspace) => show_error_toast(workspace, action, error, cx),
+                                None => log::error!("{action} failed: {error:#}"),
+                            }
+                        }
+                    }
+                    cx.notify();
+                })
+                .log_err();
+            }
+        });
+        self.opening_worktrees.insert(path, task);
+    }
+
+    /// Probes the repository's other worktrees in the background. Only a
+    /// local repository's folders can be looked at.
+    fn refresh_worktree_probes(&mut self, cx: &mut Context<Self>) {
+        if !self.git_store.read(cx).is_local() {
+            return;
+        }
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let paths = repository
+            .read(cx)
+            .linked_worktrees()
+            .iter()
+            .filter(|worktree| !worktree.is_bare)
+            .map(|worktree| worktree.path.clone())
+            .collect::<Vec<_>>();
+        let workspace = self.workspace.clone();
+        self._worktree_probe_task = Some(cx.spawn(async move |this, cx| {
+            // The graph is created inside a workspace update, so the workspace
+            // can only be read once that update is over.
+            let Ok(fs) = workspace.read_with(cx, |workspace, cx| {
+                workspace.project().read(cx).fs().clone()
+            }) else {
+                return;
+            };
+            let probes = futures::future::join_all(paths.into_iter().map(|path| {
+                let fs = fs.clone();
+                async move {
+                    let missing = !fs.is_dir(&path).await;
+                    (path, WorktreeProbe { missing })
+                }
+            }))
+            .await;
+            this.update(cx, |this, cx| {
+                this.worktree_probes = probes.into_iter().collect();
+                cx.notify();
+            })
+            .log_err();
+        }));
     }
 
     /// A dropdown that narrows the graph to one branch's history. File history
@@ -15969,5 +16263,170 @@ mod tests {
                 .map(|m| m.message.entity_id());
             assert_eq!(message_entity_id, new_entity_id);
         });
+    }
+
+    /// A repository at `/project` with one commit, checked out on `main` and in
+    /// linked worktrees on `feature` (with an untracked file) and `gone` (whose
+    /// folder was deleted), and a graph open on it.
+    async fn graph_with_linked_worktrees(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<GitGraph>,
+        Entity<Project>,
+        Oid,
+        &mut gpui::VisualTestContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new(util::path!("/project")),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+        let sha = Oid::from_bytes(&[1; 20]).unwrap();
+        fs.set_graph_commits(
+            dot_git,
+            vec![Arc::new(InitialGraphCommitData {
+                sha,
+                parents: smallvec![],
+                ref_names: vec!["HEAD -> main".into(), "feature".into(), "gone".into()],
+            })],
+        );
+        fs.set_head_for_repo(dot_git, &[], sha.to_string());
+        for (path, branch) in [
+            (util::path!("/worktrees/feature"), "feature"),
+            (util::path!("/worktrees/gone"), "gone"),
+        ] {
+            fs.add_linked_worktree_for_repo(
+                dot_git,
+                false,
+                GitWorktree {
+                    path: PathBuf::from(path),
+                    ref_name: Some(format!("refs/heads/{branch}").into()),
+                    sha: sha.to_string().into(),
+                    is_main: false,
+                    is_bare: false,
+                },
+            )
+            .await;
+        }
+        fs.insert_file(util::path!("/worktrees/feature/new.txt"), b"new".to_vec())
+            .await;
+        fs.remove_dir(
+            Path::new(util::path!("/worktrees/gone")),
+            fs::RemoveOptions {
+                recursive: true,
+                ignore_if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace_weak,
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        (git_graph, project, sha, cx)
+    }
+
+    #[gpui::test]
+    async fn test_repository_menu_lists_linked_worktrees_and_opens_one(cx: &mut TestAppContext) {
+        let (git_graph, project, _, cx) = graph_with_linked_worktrees(cx).await;
+
+        let entries = git_graph.read_with(&*cx, |graph, cx| graph.repository_menu_entries(cx));
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (
+                    entry.label.to_string(),
+                    entry.is_worktree,
+                    entry.is_selected
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("project".to_string(), false, true),
+                ("feature (feature)".to_string(), true, false),
+            ],
+            "the worktree whose folder is gone is left out"
+        );
+        let feature_path = PathBuf::from(util::path!("/worktrees/feature"));
+        assert_eq!(
+            entries[1].target,
+            RepositoryMenuTarget::Worktree(feature_path.clone()),
+            "the project has no repository for the worktree before it is picked"
+        );
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_repository_menu_target(entries[1].target.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, cx| {
+            let repository = graph
+                .get_repository(cx)
+                .expect("the graph should be on the worktree's repository");
+            let repository = repository.read(cx);
+            assert_eq!(
+                repository.work_directory_abs_path.as_ref(),
+                feature_path.as_path()
+            );
+            assert!(repository.is_linked_worktree());
+            assert_eq!(
+                graph.uncommitted_entries(cx).len(),
+                1,
+                "the worktree's untracked file is its uncommitted change"
+            );
+            assert!(graph.pending_worktree_selection.is_none());
+        });
+        project.read_with(&*cx, |project, cx| {
+            let worktree = project
+                .worktrees(cx)
+                .find(|worktree| worktree.read(cx).abs_path().as_ref() == feature_path.as_path())
+                .expect("the worktree is opened in the project");
+            assert!(
+                !worktree.read(cx).is_visible(),
+                "the opened worktree stays out of the project panel"
+            );
+        });
+
+        let entries = git_graph.read_with(&*cx, |graph, cx| graph.repository_menu_entries(cx));
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (
+                    entry.label.to_string(),
+                    entry.is_worktree,
+                    entry.is_selected
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("project".to_string(), false, false),
+                ("feature (feature)".to_string(), true, true),
+            ],
+            "the opened worktree stays listed under its main checkout"
+        );
     }
 }

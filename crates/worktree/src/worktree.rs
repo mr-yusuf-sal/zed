@@ -89,6 +89,16 @@ pub const FS_WATCH_LATENCY: Duration = Duration::from_millis(100);
 /// the watcher silently attached to a path that no longer exists.
 pub const ROOT_PATH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Roots of invisible worktrees that track their git repositories anyway: the
+/// git graph opens a linked worktree of the project's repository this way, to
+/// stage and commit in it without listing it in the project. Invisible
+/// worktrees otherwise skip git, since they are mostly files opened from
+/// outside the project.
+#[derive(Default)]
+pub struct GitTrackedInvisibleRoots(pub Vec<PathBuf>);
+
+impl gpui::Global for GitTrackedInvisibleRoots {}
+
 /// A set of local or remote files that are being opened as part of a project.
 /// Responsible for tracking related FS (for local)/collab (for remote) events and corresponding updates.
 /// Stores git repositories data and the diagnostics for the file(s).
@@ -1377,7 +1387,15 @@ impl LocalWorktree {
         let fs = self.fs.clone();
         let scanning_enabled = self.scanning_enabled;
         let force_defer_watch = self.force_defer_watch;
-        let track_git_repositories = self.visible;
+        let track_git_repositories = self.visible
+            || cx
+                .try_global::<GitTrackedInvisibleRoots>()
+                .is_some_and(|roots| {
+                    roots
+                        .0
+                        .iter()
+                        .any(|root| root.as_path() == snapshot.abs_path.as_path())
+                });
         let settings = self.settings.clone();
         let (scan_states_tx, mut scan_states_rx) = mpsc::unbounded();
         let background_scanner = cx.background_spawn({

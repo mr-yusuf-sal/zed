@@ -144,6 +144,7 @@ use util::{
     paths::{PathStyle, SanitizedPath},
     rel_path::RelPath,
 };
+pub use worktree::GitTrackedInvisibleRoots;
 use worktree::{CreatedEntry, Snapshot, Traversal};
 pub use worktree::{
     Entry, EntryKind, FS_WATCH_LATENCY, File, LocalWorktree, PathChange, ProjectEntryId,

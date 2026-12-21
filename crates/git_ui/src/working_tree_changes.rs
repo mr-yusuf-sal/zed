@@ -1991,6 +1991,16 @@ impl WorkingTreeChanges {
                 .as_ref()
                 .map(|branch| SharedString::from(branch.name().to_string()))
         });
+        // A linked worktree's changes are listed under the same headings as the main checkout's,
+        // so the form names the worktree it commits in.
+        let commit_label: SharedString = repository
+            .as_ref()
+            .map(|repository| repository.read(cx))
+            .filter(|repository| repository.is_linked_worktree())
+            .map_or_else(
+                || "Commit".into(),
+                |repository| format!("Commit to {}", repository.display_name()).into(),
+            );
         let commit_target = self.render_commit_target(repository.as_ref(), cx);
         let editor_container = |editor: Entity<Editor>| {
             div()
@@ -2023,7 +2033,7 @@ impl WorkingTreeChanges {
                 h_flex()
                     .gap_1p5()
                     .child(
-                        Label::new("Commit")
+                        Label::new(commit_label)
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )
