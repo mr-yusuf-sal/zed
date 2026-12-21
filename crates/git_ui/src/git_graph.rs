@@ -21,6 +21,7 @@ use collections::{BTreeMap, BTreeSet, HashMap, HashSet, IndexSet};
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use file_icons::FileIcons;
+use futures::StreamExt as _;
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
@@ -1209,12 +1210,24 @@ struct GraphData {
     visible_lines: RefCell<Option<(Range<usize>, usize, Rc<[Rc<CommitLine>]>)>>,
     active_commit_lines: HashMap<CommitLineKey, usize>,
     active_commit_lines_by_parent: HashMap<Oid, SmallVec<[usize; 1]>>,
-    /// When set, the graph starts with a row for the working tree's uncommitted
-    /// changes, drawn as a child of this commit (HEAD).
-    uncommitted_parent: Option<Oid>,
-    /// Whether that row was added. It shifts every commit one row below its
+    /// The rows for working trees' uncommitted changes that the graph starts
+    /// with: the one the graph is open on first, then the other worktrees'.
+    uncommitted_rows: Vec<UncommittedRow>,
+    /// How many of those rows were added. They shift every commit below its
     /// index in the repository's graph data, see `repository_offset`.
-    has_uncommitted_row: bool,
+    uncommitted_row_count: usize,
+}
+
+/// A row above the commits for a working tree's uncommitted changes.
+#[derive(Clone, Debug, PartialEq)]
+struct UncommittedRow {
+    /// The linked worktree it is for, or `None` for the working tree the graph
+    /// is open on.
+    worktree: Option<PathBuf>,
+    /// The commit the row is drawn as a child of: the working tree's HEAD,
+    /// unless that is a detached HEAD the graph doesn't have, whose line would
+    /// run to the bottom of the graph without ever reaching it.
+    parent: Option<Oid>,
 }
 
 impl GraphData {
@@ -1233,8 +1246,8 @@ impl GraphData {
             visible_lines: RefCell::new(None),
             active_commit_lines: HashMap::default(),
             active_commit_lines_by_parent: HashMap::default(),
-            uncommitted_parent: None,
-            has_uncommitted_row: false,
+            uncommitted_rows: Vec::new(),
+            uncommitted_row_count: 0,
         }
     }
 
@@ -1251,7 +1264,7 @@ impl GraphData {
         self.next_color = BranchColor(0);
         self.max_commit_count = AllCommitCount::NotLoaded;
         self.max_lanes = 0;
-        self.has_uncommitted_row = false;
+        self.uncommitted_row_count = 0;
     }
 
     /// The lines that cross `rows`, without scanning every line in the graph:
@@ -1303,18 +1316,25 @@ impl GraphData {
     }
 
     fn add_commits(&mut self, commits: &[Arc<InitialGraphCommitData>]) {
-        if self.commits.is_empty()
-            && !commits.is_empty()
-            && let Some(parent) = self.uncommitted_parent
-            // No commit has the all-zero id, so it can stand for the uncommitted row.
-            && let Ok(sha) = Oid::from_bytes(&[0; 20])
-        {
-            self.has_uncommitted_row = true;
-            self.add_commit_rows(&[Arc::new(InitialGraphCommitData {
-                sha,
-                parents: smallvec![parent],
-                ref_names: Vec::new(),
-            })]);
+        if self.commits.is_empty() && !commits.is_empty() && !self.uncommitted_rows.is_empty() {
+            let rows = self
+                .uncommitted_rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    // No commit has an id of zeros but for its last byte, so
+                    // those stand for the uncommitted rows.
+                    let mut sha = [0; 20];
+                    sha[19] = u8::try_from(index).ok()?;
+                    Some(Arc::new(InitialGraphCommitData {
+                        sha: Oid::from_bytes(&sha).ok()?,
+                        parents: row.parent.into_iter().collect(),
+                        ref_names: Vec::new(),
+                    }))
+                })
+                .collect::<Vec<_>>();
+            self.uncommitted_row_count = rows.len();
+            self.add_commit_rows(&rows);
         }
         self.add_commit_rows(commits);
     }
@@ -1322,7 +1342,7 @@ impl GraphData {
     /// How many rows come before the repository's first commit, to turn the
     /// repository's commit indices into rows and back.
     fn repository_offset(&self) -> usize {
-        self.has_uncommitted_row as usize
+        self.uncommitted_row_count
     }
 
     fn add_commit_rows(&mut self, commits: &[Arc<InitialGraphCommitData>]) {
@@ -2159,13 +2179,13 @@ enum RefKind {
 struct SelectedRows {
     cursor: Option<usize>,
     rows: Rc<BTreeSet<usize>>,
-    uncommitted_row_selected: bool,
+    uncommitted_row_selected: Option<usize>,
 }
 
 impl SelectedRows {
     fn contains(&self, idx: usize) -> bool {
-        if self.uncommitted_row_selected {
-            return idx == 0;
+        if let Some(row) = self.uncommitted_row_selected {
+            return idx == row;
         }
         if self.rows.is_empty() {
             self.cursor == Some(idx)
@@ -2257,8 +2277,10 @@ pub struct GitGraph {
     repo_work_directory: Option<Arc<Path>>,
     changed_files_scroll_handle: UniformListScrollHandle,
     selected_commits_scroll_handle: UniformListScrollHandle,
-    /// Whether the "Uncommitted Changes" row is selected instead of a commit.
+    /// Whether an "Uncommitted Changes" row is selected instead of a commit.
     uncommitted_selected: bool,
+    /// Which of the uncommitted rows is selected, by row.
+    selected_uncommitted_row: usize,
     /// Set once the uncommitted row was selected on opening or the user picked
     /// something, so it is not selected again behind their back on a later edit.
     uncommitted_default_applied: bool,
@@ -2292,6 +2314,7 @@ pub struct GitGraph {
     /// The repository's other worktrees by path, as last probed in the background.
     worktree_probes: HashMap<PathBuf, WorktreeProbe>,
     _worktree_probe_task: Option<Task<()>>,
+    last_worktree_probe: Option<Instant>,
     /// Linked worktrees opened in the project, out of sight, so that the git store has a
     /// repository to stage and commit in for each. The project only keeps a weak handle to an
     /// invisible worktree, so they live as long as the graph holds them here.
@@ -2304,12 +2327,39 @@ pub struct GitGraph {
 
 /// What the graph last found out, in the background, about one of the repository's other
 /// worktrees. Their working trees are outside the project, so nothing tells the graph when
-/// they change: they are probed again when the graph opens, when it switches repository and
-/// when the worktree list changes.
+/// they change: they are probed again when the graph opens or gets focus, when it switches
+/// repository, and when the worktree list or the refs change.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct WorktreeProbe {
     /// The folder is gone, which `git worktree list` calls prunable.
     missing: bool,
+    /// Files with uncommitted changes, from `git status`. Not probed for a worktree the git
+    /// store has a repository for, whose own status is live.
+    changed_files: usize,
+}
+
+/// How many other worktrees get an uncommitted row and are probed with `git status`.
+const MAX_WORKTREE_ROWS: usize = 8;
+
+/// How long a probe of the other worktrees counts as fresh when the graph gets focus.
+const WORKTREE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How many files have uncommitted changes in the worktree at `path`, by the
+/// same `git status` the git store runs for its repositories.
+async fn changed_file_count(
+    fs: &dyn Fs,
+    path: &Path,
+    git_binary_path: Option<&Path>,
+) -> anyhow::Result<usize> {
+    let repository = fs.open_repo(&path.join(".git"), git_binary_path)?;
+    let status = repository
+        .status(&[RepoPath::from_rel_path(util::rel_path::RelPath::empty())])
+        .await?;
+    Ok(status
+        .entries
+        .iter()
+        .filter(|(_, status)| status.has_changes())
+        .count())
 }
 
 /// What an entry of the repository menu switches the graph to.
@@ -2499,6 +2549,17 @@ impl GitGraph {
         let focus_handle = cx.focus_handle();
         cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
             .detach();
+        // The other worktrees' files change without any event reaching this project, so coming
+        // back to the graph is when they are looked at again.
+        cx.on_focus_in(&focus_handle, window, |this, _, cx| {
+            if this
+                .last_worktree_probe
+                .is_none_or(|probed| probed.elapsed() >= WORKTREE_PROBE_INTERVAL)
+            {
+                this.refresh_worktree_probes(cx);
+            }
+        })
+        .detach();
         let working_tree_changes = cx.new(|cx| {
             WorkingTreeChanges::new(
                 workspace.clone(),
@@ -2520,11 +2581,35 @@ impl GitGraph {
                     if let Some(repository) = this.get_repository(cx) {
                         this.on_repository_event(repository, repo_event, cx);
                     }
+                } else if matches!(
+                    repo_event,
+                    RepositoryEvent::StatusesChanged
+                        | RepositoryEvent::HeadChanged
+                        | RepositoryEvent::BranchListChanged
+                ) && this.is_other_worktree_repository(*updated_repo_id, cx)
+                {
+                    // From its first status on, the repository counts the
+                    // worktree's changes rather than the probe.
+                    if matches!(repo_event, RepositoryEvent::StatusesChanged)
+                        && let Some(path) = this
+                            .git_store
+                            .read(cx)
+                            .repositories()
+                            .get(updated_repo_id)
+                            .map(|repository| repository.read(cx).work_directory_abs_path.clone())
+                        && let Some(probe) = this.worktree_probes.get_mut(path.as_ref())
+                    {
+                        probe.changed_files = 0;
+                    }
+                    this.sync_uncommitted_row(cx);
+                    cx.notify();
                 }
             }
             GitStoreEvent::RepositoryAdded | GitStoreEvent::RepositoryRemoved(_) => {
                 this.follow_rescanned_repository(cx);
                 this.follow_pending_worktree_selection(cx);
+                this.sync_uncommitted_row(cx);
+                cx.notify();
             }
             _ => {}
         })
@@ -2650,6 +2735,7 @@ impl GitGraph {
             changed_files_scroll_handle: UniformListScrollHandle::new(),
             selected_commits_scroll_handle: UniformListScrollHandle::new(),
             uncommitted_selected: false,
+            selected_uncommitted_row: 0,
             uncommitted_default_applied: false,
             working_tree_changes,
             operation_in_progress: None,
@@ -2672,6 +2758,7 @@ impl GitGraph {
             next_ref_overlay_id: 0,
             worktree_probes: HashMap::default(),
             _worktree_probe_task: None,
+            last_worktree_probe: None,
             opened_worktrees: HashMap::default(),
             opening_worktrees: HashMap::default(),
             pending_worktree_selection: None,
@@ -2679,7 +2766,7 @@ impl GitGraph {
 
         this.apply_saved_split_ratio(cx);
         this.refresh_worktree_probes(cx);
-        this.graph_data.uncommitted_parent = this.wanted_uncommitted_parent(cx);
+        this.graph_data.uncommitted_rows = this.wanted_uncommitted_rows(cx);
         this.fetch_initial_graph_data(cx);
         this.refresh_operation_in_progress(cx);
         this.select_uncommitted_by_default(cx);
@@ -2971,6 +3058,9 @@ impl GitGraph {
                             AllCommitCount::NotLoaded => 0,
                         };
                         self.graph_data.max_commit_count = AllCommitCount::FullyLoaded(count);
+                        // A detached worktree's HEAD gets a line once the
+                        // whole graph shows whether it has that commit.
+                        self.sync_uncommitted_row(cx);
                         cx.notify();
                     }
                     GitGraphEvent::LoadingError => {
@@ -3031,6 +3121,8 @@ impl GitGraph {
             // and the stash changed, and not for the initial scans.
             RepositoryEvent::GraphDataCleared => {
                 self.reload_after_ref_change(cx);
+                // Refs moving can mean a commit in another worktree.
+                self.refresh_worktree_probes(cx);
             }
             RepositoryEvent::GitWorktreeListChanged => {
                 self.refresh_worktree_probes(cx);
@@ -3642,12 +3734,18 @@ impl GitGraph {
         // users scroll through the git graph
         if let Some(repository) = repository.as_ref() {
             const FETCH_RANGE: usize = 100;
+            // The uncommitted rows stand for no commit.
+            let first_commit_row = self.graph_data.repository_offset();
             repository.update(cx, |repository, cx| {
                 self.graph_data.commits[range.start.saturating_sub(FETCH_RANGE)
                     ..(range.end + FETCH_RANGE)
                         .min(self.graph_data.commits.len().saturating_sub(1))]
                     .iter()
-                    .filter(|commit| !commit.data.sha.is_zero())
+                    .enumerate()
+                    .filter(|(offset, _)| {
+                        range.start.saturating_sub(FETCH_RANGE) + offset >= first_commit_row
+                    })
+                    .map(|(_, commit)| commit)
                     .for_each(|commit| {
                         repository.fetch_commit_data(commit.data.sha, false, cx);
                     });
@@ -3956,8 +4054,9 @@ impl GitGraph {
         SelectedRows {
             cursor: self.selected_entry_idx,
             rows: self.multi_selected_idxs.clone(),
-            uncommitted_row_selected: self.uncommitted_selected
-                && self.graph_data.has_uncommitted_row,
+            uncommitted_row_selected: (self.uncommitted_selected
+                && self.selected_uncommitted_row < self.graph_data.uncommitted_row_count)
+                .then_some(self.selected_uncommitted_row),
         }
     }
 
@@ -4097,6 +4196,12 @@ impl GitGraph {
                 ScrollStrategy::Nearest,
                 cx,
             );
+        } else if self.uncommitted_selected && self.selected_uncommitted_row > 0 {
+            self.select_entry(
+                self.selected_uncommitted_row - 1,
+                ScrollStrategy::Nearest,
+                cx,
+            );
         } else {
             self.select_first(&SelectFirst, window, cx);
         }
@@ -4111,8 +4216,13 @@ impl GitGraph {
                 ScrollStrategy::Nearest,
                 cx,
             );
-        } else if self.uncommitted_selected && self.graph_data.has_uncommitted_row {
-            self.select_entry(1, ScrollStrategy::Nearest, cx);
+        } else if self.uncommitted_selected && self.graph_data.uncommitted_row_count > 0 {
+            self.select_entry(
+                (self.selected_uncommitted_row + 1)
+                    .min(self.graph_data.commits.len().saturating_sub(1)),
+                ScrollStrategy::Nearest,
+                cx,
+            );
         } else {
             self.select_prev(&SelectPrevious, window, cx);
         }
@@ -4293,7 +4403,7 @@ impl GitGraph {
         // Moving onto the uncommitted row (with the arrow keys, say) shows the
         // working tree's changes; it isn't a commit to load.
         if self.is_uncommitted_row(idx) {
-            self.select_uncommitted(cx);
+            self.select_uncommitted_row(idx, cx);
             return;
         }
         if idx >= self.graph_data.commits.len() {
@@ -5242,7 +5352,7 @@ impl GitGraph {
             return;
         }
         self.log_source = log_source;
-        self.graph_data.uncommitted_parent = self.wanted_uncommitted_parent(cx);
+        self.graph_data.uncommitted_rows = self.wanted_uncommitted_rows(cx);
         self.pending_select_sha = None;
         // The selection is kept as row indices, which mean other commits once
         // the graph is reloaded for a different source.
@@ -5302,7 +5412,7 @@ impl GitGraph {
             return;
         }
         self.log_source = LogSource::All;
-        self.graph_data.uncommitted_parent = self.wanted_uncommitted_parent(cx);
+        self.graph_data.uncommitted_rows = self.wanted_uncommitted_rows(cx);
         self.pending_select_sha = None;
         self.clear_selection();
         cx.emit(ItemEvent::Edit);
@@ -5587,8 +5697,10 @@ impl GitGraph {
         self.opening_worktrees.insert(path, task);
     }
 
-    /// Probes the repository's other worktrees in the background. Only a
-    /// local repository's folders can be looked at.
+    /// Probes the repository's other worktrees in the background: whether
+    /// their folders exist and, for up to `MAX_WORKTREE_ROWS` the git store
+    /// has no repository for, how many files `git status` lists, four at a
+    /// time. Only a local repository's folders can be looked at.
     fn refresh_worktree_probes(&mut self, cx: &mut Context<Self>) {
         if !self.git_store.read(cx).is_local() {
             return;
@@ -5596,14 +5708,24 @@ impl GitGraph {
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
-        let paths = repository
+        let mut worktrees = repository
             .read(cx)
             .linked_worktrees()
             .iter()
             .filter(|worktree| !worktree.is_bare)
             .map(|worktree| worktree.path.clone())
             .collect::<Vec<_>>();
+        worktrees.sort();
+        let worktrees = worktrees
+            .into_iter()
+            .map(|path| {
+                let has_repository = self.repository_at(&path, cx).is_some();
+                (path, has_repository)
+            })
+            .collect::<Vec<_>>();
+        let git_binary_path = repository.read(cx).git_binary_path(cx);
         let workspace = self.workspace.clone();
+        self.last_worktree_probe = Some(Instant::now());
         self._worktree_probe_task = Some(cx.spawn(async move |this, cx| {
             // The graph is created inside a workspace update, so the workspace
             // can only be read once that update is over.
@@ -5612,16 +5734,46 @@ impl GitGraph {
             }) else {
                 return;
             };
-            let probes = futures::future::join_all(paths.into_iter().map(|path| {
-                let fs = fs.clone();
-                async move {
-                    let missing = !fs.is_dir(&path).await;
-                    (path, WorktreeProbe { missing })
+            let git_binary_path = git_binary_path.await;
+            let mut statuses_left = MAX_WORKTREE_ROWS;
+            let probes = worktrees.into_iter().map(|(path, has_repository)| {
+                let read_status = !has_repository && statuses_left > 0;
+                if read_status {
+                    statuses_left -= 1;
                 }
-            }))
-            .await;
+                let fs = fs.clone();
+                let git_binary_path = git_binary_path.clone();
+                async move {
+                    if !fs.is_dir(&path).await {
+                        let probe = WorktreeProbe {
+                            missing: true,
+                            changed_files: 0,
+                        };
+                        return (path, probe);
+                    }
+                    let changed_files = if read_status {
+                        changed_file_count(fs.as_ref(), &path, git_binary_path.as_deref())
+                            .await
+                            .with_context(|| format!("reading the status of {}", path.display()))
+                            .log_err()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let probe = WorktreeProbe {
+                        missing: false,
+                        changed_files,
+                    };
+                    (path, probe)
+                }
+            });
+            let probes = futures::stream::iter(probes)
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
             this.update(cx, |this, cx| {
                 this.worktree_probes = probes.into_iter().collect();
+                this.sync_uncommitted_row(cx);
                 cx.notify();
             })
             .log_err();
@@ -5910,46 +6062,218 @@ impl GitGraph {
     }
 
     fn is_uncommitted_row(&self, idx: usize) -> bool {
-        self.graph_data.has_uncommitted_row && idx == 0
+        idx < self.graph_data.uncommitted_row_count
     }
 
-    /// The commit the uncommitted row hangs off, or `None` when there should be
-    /// no row. Only the all-branches graph gets one, because a single branch's
-    /// history may not contain HEAD, and the row would then have a line running
-    /// to the bottom of the graph without ever reaching its parent.
-    fn wanted_uncommitted_parent(&self, cx: &App) -> Option<Oid> {
-        if self.log_source != LogSource::All || self.uncommitted_changes(cx).next().is_none() {
+    /// The rows for uncommitted changes there should be, in order: the working
+    /// tree the graph is open on, when it is dirty, then up to
+    /// `MAX_WORKTREE_ROWS` other dirty worktrees by path. Only the
+    /// all-branches graph gets them, because a single branch's history may not
+    /// contain a working tree's HEAD, and the row would then have a line
+    /// running to the bottom of the graph without ever reaching its parent.
+    fn wanted_uncommitted_rows(&self, cx: &App) -> Vec<UncommittedRow> {
+        if self.log_source != LogSource::All {
+            return Vec::new();
+        }
+        let Some(repository) = self.get_repository(cx) else {
+            return Vec::new();
+        };
+        let repository = repository.read(cx);
+        let mut rows = Vec::new();
+        if self.uncommitted_changes(cx).next().is_some()
+            && let Some(head) = repository
+                .head_commit
+                .as_ref()
+                .and_then(|head| head.sha.parse::<Oid>().ok())
+        {
+            rows.push(UncommittedRow {
+                worktree: None,
+                parent: Some(head),
+            });
+        }
+        let loaded = repository.get_graph_data(self.log_source.clone(), self.log_order);
+        let worktree_rows = self
+            .other_worktrees(cx)
+            .into_iter()
+            .filter(|worktree| self.worktree_changed_file_count(&worktree.path, cx) > 0)
+            .take(MAX_WORKTREE_ROWS)
+            .map(|worktree| UncommittedRow {
+                // A branch is in the graph's `--branches`, but a detached HEAD
+                // is only there if a ref also reaches it.
+                parent: worktree.sha.parse::<Oid>().ok().filter(|sha| {
+                    worktree.ref_name.is_some()
+                        || loaded.is_some_and(|data| data.commit_oid_to_index.contains_key(sha))
+                }),
+                worktree: Some(worktree.path.clone()),
+            });
+        rows.extend(worktree_rows);
+        rows
+    }
+
+    /// The repository's worktrees other than the one the graph is open on,
+    /// by path, without bare ones and ones whose folder is gone.
+    fn other_worktrees<'a>(&self, cx: &'a App) -> Vec<&'a GitWorktree> {
+        let Some(repository) = self.git_store.read(cx).repositories().get(&self.repo_id) else {
+            return Vec::new();
+        };
+        let repository = repository.read(cx);
+        let mut worktrees = repository
+            .linked_worktrees()
+            .iter()
+            .filter(|worktree| {
+                !worktree.is_bare
+                    && worktree.path.as_path() != repository.work_directory_abs_path.as_ref()
+                    && !self
+                        .worktree_probes
+                        .get(&worktree.path)
+                        .is_some_and(|probe| probe.missing)
+            })
+            .collect::<Vec<_>>();
+        worktrees.sort_by(|left, right| left.path.cmp(&right.path));
+        worktrees
+    }
+
+    fn is_other_worktree_repository(&self, repo_id: RepositoryId, cx: &App) -> bool {
+        let git_store = self.git_store.read(cx);
+        let Some(updated) = git_store.repositories().get(&repo_id) else {
+            return false;
+        };
+        let updated_path = updated.read(cx).work_directory_abs_path.clone();
+        git_store
+            .repositories()
+            .get(&self.repo_id)
+            .is_some_and(|repository| {
+                repository
+                    .read(cx)
+                    .linked_worktrees()
+                    .iter()
+                    .any(|worktree| worktree.path.as_path() == updated_path.as_ref())
+            })
+    }
+
+    fn repository_entity_at(&self, path: &Path, cx: &App) -> Option<Entity<Repository>> {
+        let repo_id = self.repository_at(path, cx)?;
+        self.git_store
+            .read(cx)
+            .repositories()
+            .get(&repo_id)
+            .cloned()
+    }
+
+    /// A worktree the git store has a repository for is counted from its live
+    /// status, any other from the last probe. A repository just opened has no
+    /// status until its first scan, so the probe counts until then: otherwise
+    /// the row would drop out, taking the selection with it, and come back.
+    fn worktree_changed_file_count(&self, path: &Path, cx: &App) -> usize {
+        let probed = self
+            .worktree_probes
+            .get(path)
+            .map_or(0, |probe| probe.changed_files);
+        match self.repository_entity_at(path, cx) {
+            Some(repository) => repository
+                .read(cx)
+                .cached_status()
+                .filter(|entry| entry.status.has_changes())
+                .count()
+                .max(probed),
+            None => probed,
+        }
+    }
+
+    /// The repository of an uncommitted row: the graph's own, or the git
+    /// store's repository for the worktree, which is `None` until the worktree
+    /// has been opened.
+    fn uncommitted_row_repository(
+        &self,
+        row: &UncommittedRow,
+        cx: &App,
+    ) -> Option<Entity<Repository>> {
+        match &row.worktree {
+            None => self.get_repository(cx),
+            Some(path) => self.repository_entity_at(path, cx),
+        }
+    }
+
+    /// The uncommitted row the detail panel shows, or `None` for the graph's
+    /// own working tree, which it shows when nothing else is selected.
+    fn panel_uncommitted_row(&self) -> Option<&UncommittedRow> {
+        if !self.uncommitted_selected {
             return None;
         }
-        let repository = self.get_repository(cx)?;
-        let head = repository.read(cx).head_commit.as_ref()?;
-        head.sha.parse::<Oid>().ok()
+        self.graph_data
+            .uncommitted_rows
+            .get(self.selected_uncommitted_row)
+            .filter(|row| row.worktree.is_some())
     }
 
-    /// Adds or removes the uncommitted row when the tree becomes dirty or clean,
-    /// or moves it when HEAD moves. The lanes are laid out once as commits
-    /// arrive, so the graph is rebuilt rather than patched.
+    fn panel_repository(&self, cx: &App) -> Option<Entity<Repository>> {
+        match self.panel_uncommitted_row() {
+            Some(row) => self.uncommitted_row_repository(row, cx),
+            None => self.get_repository(cx),
+        }
+    }
+
+    /// "incapon-z1 (focus-z1)" for the worktree at `path`.
+    fn worktree_row_label(&self, path: &Path, cx: &App) -> SharedString {
+        let Some(repository) = self.get_repository(cx) else {
+            return path.display().to_string().into();
+        };
+        let repository = repository.read(cx);
+        repository
+            .linked_worktrees()
+            .iter()
+            .find(|worktree| worktree.path.as_path() == path)
+            .map(|worktree| {
+                worktree_label(
+                    worktree,
+                    repository.main_worktree_abs_path(),
+                    repository.path_style,
+                )
+            })
+            .unwrap_or_else(|| path.display().to_string().into())
+    }
+
+    /// Adds, removes or moves the uncommitted rows when a working tree becomes
+    /// dirty or clean, or its HEAD moves. The lanes are laid out once as
+    /// commits arrive, so the graph is rebuilt rather than patched.
     fn sync_uncommitted_row(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.wanted_uncommitted_parent(cx);
-        if wanted == self.graph_data.uncommitted_parent {
+        let wanted = self.wanted_uncommitted_rows(cx);
+        if wanted == self.graph_data.uncommitted_rows {
             return;
         }
-        let had_row = self.graph_data.uncommitted_parent.is_some();
-        self.graph_data.uncommitted_parent = wanted;
+        let old_count = self.graph_data.uncommitted_rows.len();
+        let selected_worktree = self
+            .uncommitted_selected
+            .then(|| {
+                self.graph_data
+                    .uncommitted_rows
+                    .get(self.selected_uncommitted_row)
+                    .map(|row| row.worktree.clone())
+            })
+            .flatten();
+        self.graph_data.uncommitted_rows = wanted;
         self.invalidate_state(cx);
 
-        // The selection is kept as a row index, so it moves with the row.
+        // The selection is kept as a row index, so it moves with the rows.
         if let Some(idx) = self.selected_entry_idx {
-            self.selected_entry_idx = match (had_row, wanted.is_some()) {
-                (false, true) => Some(idx + 1),
-                (true, false) => idx.checked_sub(1),
-                _ => Some(idx),
-            };
+            self.selected_entry_idx =
+                (idx + self.graph_data.uncommitted_rows.len()).checked_sub(old_count);
         }
-        if wanted.is_none() && self.uncommitted_selected {
-            self.clear_selection();
-            cx.emit(ItemEvent::Edit);
-            cx.notify();
+        if self.uncommitted_selected {
+            let still_there = selected_worktree.and_then(|selected| {
+                self.graph_data
+                    .uncommitted_rows
+                    .iter()
+                    .position(|row| row.worktree == selected)
+            });
+            match still_there {
+                Some(row) => self.selected_uncommitted_row = row,
+                None => {
+                    self.clear_selection();
+                    cx.emit(ItemEvent::Edit);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -5957,44 +6281,74 @@ impl GitGraph {
     /// a graph opened on a dirty tree starts by showing what isn't committed.
     /// Statuses arrive after the graph is created, so this is retried on
     /// repository events until it applies or the user selects something.
+    /// Only the graph's own working tree is selected this way.
     fn select_uncommitted_by_default(&mut self, cx: &mut Context<Self>) {
         if self.uncommitted_default_applied
             || self.pending_select_sha.is_some()
             || self.selected_entry_idx.is_some()
-            || self.wanted_uncommitted_parent(cx).is_none()
+            || !self
+                .wanted_uncommitted_rows(cx)
+                .first()
+                .is_some_and(|row| row.worktree.is_none())
         {
             return;
         }
         self.uncommitted_default_applied = true;
         self.uncommitted_selected = true;
+        self.selected_uncommitted_row = 0;
         cx.notify();
     }
 
+    #[cfg(test)]
     fn select_uncommitted(&mut self, cx: &mut Context<Self>) {
+        self.select_uncommitted_row(0, cx);
+    }
+
+    /// Selects an uncommitted row. Another worktree's row opens that worktree
+    /// in the project, if it isn't yet, so its changes can be staged and
+    /// committed; the panel says so until the git store has its repository.
+    fn select_uncommitted_row(&mut self, row: usize, cx: &mut Context<Self>) {
         self.clear_selection();
         cx.emit(ItemEvent::Edit);
         cx.notify();
         self.uncommitted_selected = true;
+        self.selected_uncommitted_row = row;
+        if let Some(path) = self
+            .graph_data
+            .uncommitted_rows
+            .get(row)
+            .and_then(|row| row.worktree.clone())
+            && self.repository_at(&path, cx).is_none()
+        {
+            self.open_worktree(path, cx);
+        }
         self.table_interaction_state.update(cx, |state, cx| {
             state
                 .scroll_handle
-                .scroll_to_item(0, ScrollStrategy::Nearest);
+                .scroll_to_item(row, ScrollStrategy::Nearest);
             cx.notify();
         });
         cx.notify();
     }
 
+    /// Opens the project diff on `repository`'s changes. Another worktree's
+    /// changes are opened at their first file, since the project diff
+    /// otherwise shows the project's active repository.
     fn open_uncommitted_diff(
         &self,
-        repo_path: Option<RepoPath>,
+        repository: Option<Entity<Repository>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let project_path = repo_path.and_then(|repo_path| {
-            self.get_repository(cx)?
-                .read(cx)
-                .repo_path_to_project_path(&repo_path, cx)
-        });
+        let project_path = repository
+            .filter(|repository| repository.read(cx).id != self.repo_id)
+            .and_then(|repository| {
+                let repository = repository.read(cx);
+                let first = repository
+                    .cached_status()
+                    .find(|entry| entry.status.has_changes())?;
+                repository.repo_path_to_project_path(&first.repo_path, cx)
+            });
         let workspace = self.workspace.clone();
         // Opening the diff activates it in the pane, which deactivates this
         // graph's tab and updates the graph. Callers are inside an update of
@@ -6012,32 +6366,66 @@ impl GitGraph {
         });
     }
 
-    /// The table cells for the uncommitted row: what a commit row shows, with
+    /// The file count and, when the git store has the working tree's
+    /// repository, its line totals. A worktree only probed with `git status`
+    /// has no line totals.
+    fn uncommitted_row_totals(
+        &self,
+        row: Option<&UncommittedRow>,
+        cx: &App,
+    ) -> (usize, Option<(usize, usize)>) {
+        let repository = match row {
+            Some(row) => self.uncommitted_row_repository(row, cx),
+            None => self.get_repository(cx),
+        };
+        let Some(repository) = repository else {
+            let file_count = row
+                .and_then(|row| row.worktree.as_ref())
+                .map_or(0, |path| self.worktree_changed_file_count(path, cx));
+            return (file_count, None);
+        };
+        let (file_count, added, deleted) = repository
+            .read(cx)
+            .cached_status()
+            .filter(|entry| entry.status.has_changes())
+            .fold((0, 0, 0), |(file_count, added, deleted), entry| {
+                let (entry_added, entry_deleted) = entry
+                    .diff_stat
+                    .map_or((0, 0), |stat| (stat.added as usize, stat.deleted as usize));
+                (file_count + 1, added + entry_added, deleted + entry_deleted)
+            });
+        (file_count, Some((added, deleted)))
+    }
+
+    /// The table cells for an uncommitted row: what a commit row shows, with
     /// the file count in place of a subject and the line totals in place of
-    /// the SHA. It has no date or author.
+    /// the SHA. It has no date or author. Another worktree's row is titled
+    /// with the worktree's name and branch.
     fn render_uncommitted_row_cells(
         &self,
         idx: usize,
         row_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let (file_count, added, deleted) =
-            self.uncommitted_changes(cx)
-                .fold((0, 0, 0), |(file_count, added, deleted), entry| {
-                    let (entry_added, entry_deleted) = entry
-                        .diff_stat
-                        .map_or((0, 0), |stat| (stat.added as usize, stat.deleted as usize));
-                    (file_count + 1, added + entry_added, deleted + entry_deleted)
-                });
+        let row = self.graph_data.uncommitted_rows.get(idx);
+        let (file_count, line_totals) = self.uncommitted_row_totals(row, cx);
+        let title: SharedString = match row.and_then(|row| row.worktree.as_ref()) {
+            Some(path) => format!(
+                "Uncommitted Changes \u{2014} {}",
+                self.worktree_row_label(path, cx)
+            )
+            .into(),
+            None => "Uncommitted Changes".into(),
+        };
         let is_selected = self.selected_rows().contains(idx);
 
         vec![
             h_flex()
-                .id("uncommitted-subject")
+                .id(("uncommitted-subject", idx))
                 .gap_2()
                 .overflow_hidden()
                 .child(
-                    Label::new("Uncommitted Changes")
+                    Label::new(title)
                         .italic()
                         .when(!is_selected, |label| label.color(Color::Muted))
                         .truncate(),
@@ -6055,13 +6443,39 @@ impl GitGraph {
             div().h(row_height).into_any_element(),
             h_flex()
                 .h(row_height)
-                .child(DiffStat::new("uncommitted-diff-stat", added, deleted))
+                .children(line_totals.map(|(added, deleted)| {
+                    DiffStat::new(("uncommitted-diff-stat", idx), added, deleted)
+                }))
                 .into_any_element(),
         ]
     }
 
     fn render_uncommitted_panel(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let file_count = self.uncommitted_changes(cx).count();
+        let row = self.panel_uncommitted_row().cloned();
+        let repository = self.panel_repository(cx);
+        // The changes list follows the row shown here, whichever way it was
+        // selected; it does nothing when the repository is the same.
+        if let Some(repository) = &repository {
+            let repo_id = repository.read(cx).id;
+            self.working_tree_changes.update(cx, |changes, cx| {
+                changes.set_repository(Some(repo_id), cx);
+            });
+        }
+        let (file_count, _) = self.uncommitted_row_totals(row.as_ref(), cx);
+        let worktree_label = row
+            .as_ref()
+            .and_then(|row| row.worktree.as_ref())
+            .map(|path| self.worktree_row_label(path, cx));
+        let title = match &worktree_label {
+            Some(label) => format!(
+                "Uncommitted Changes \u{2014} {label} ({file_count} {})",
+                if file_count == 1 { "file" } else { "files" }
+            ),
+            None => format!(
+                "Uncommitted Changes ({file_count} {})",
+                if file_count == 1 { "file" } else { "files" }
+            ),
+        };
 
         let header = h_flex()
             .w_full()
@@ -6072,15 +6486,7 @@ impl GitGraph {
                     .size(IconSize::Small)
                     .color(Color::Modified),
             )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Label::new(format!(
-                        "Uncommitted Changes ({file_count} {})",
-                        if file_count == 1 { "file" } else { "files" }
-                    ))
-                    .truncate(),
-                ),
-            )
+            .child(div().flex_1().min_w_0().child(Label::new(title).truncate()))
             .child(self.render_detail_panel_controls(false, cx));
 
         let actions = h_flex()
@@ -6100,7 +6506,7 @@ impl GitGraph {
                     .style(ButtonStyle::OutlinedGhost)
                     .label_size(LabelSize::Small)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_uncommitted_diff(None, window, cx);
+                        this.open_uncommitted_diff(this.panel_repository(cx), window, cx);
                     })),
             )
             .child(
@@ -6112,9 +6518,10 @@ impl GitGraph {
                     )
                     .style(ButtonStyle::OutlinedGhost)
                     .label_size(LabelSize::Small)
+                    .disabled(repository.is_none())
                     .on_click({
                         let workspace = self.workspace.clone();
-                        let repository = self.get_repository(cx);
+                        let repository = repository.clone();
                         move |_, window, cx| {
                             with_git_panel(
                                 &workspace,
@@ -6137,13 +6544,16 @@ impl GitGraph {
             .child(header.flex_none())
             .child(actions.flex_none())
             .child(Divider::horizontal())
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(self.working_tree_changes.clone()),
-            )
+            .child(v_flex().flex_1().min_h_0().overflow_hidden().map(|this| {
+                match (&repository, &worktree_label) {
+                    (None, Some(label)) => this.p_2().child(
+                        Label::new(format!("Opening {label}\u{2026}"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                    _ => this.child(self.working_tree_changes.clone()),
+                }
+            }))
             .into_any_element()
     }
     fn detail_panel_container(&self, cx: &App) -> Div {
@@ -10190,9 +10600,9 @@ impl GitGraph {
         }
 
         if self.is_uncommitted_row(entry_idx) {
-            self.select_uncommitted(cx);
+            self.select_uncommitted_row(entry_idx, cx);
             if event.click_count() >= 2 {
-                self.open_uncommitted_diff(None, window, cx);
+                self.open_uncommitted_diff(self.panel_repository(cx), window, cx);
             }
             return;
         }
@@ -12253,14 +12663,17 @@ mod tests {
     fn the_uncommitted_row_leaves_the_branch_chip_on_its_commit() {
         let head = Oid::from_bytes(&[1; 20]).expect("20 bytes make an oid");
         let mut graph_data = GraphData::new(8);
-        graph_data.uncommitted_parent = Some(head);
+        graph_data.uncommitted_rows = vec![UncommittedRow {
+            worktree: None,
+            parent: Some(head),
+        }];
         graph_data.add_commits(&[Arc::new(InitialGraphCommitData {
             sha: head,
             parents: smallvec![],
             ref_names: vec!["HEAD -> master".into(), "origin/master".into()],
         })]);
 
-        assert!(graph_data.has_uncommitted_row);
+        assert_eq!(graph_data.uncommitted_row_count, 1);
         let head_branch = Some(SharedString::from("master"));
         let upstream = Some(SharedString::from("origin/master"));
         // Each row's main chip: (label, remotes, has the check).
@@ -14696,7 +15109,7 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
-            Path::new("/project"),
+            Path::new(util::path!("/project")),
             serde_json::json!({
                 ".git": {},
                 "file.txt": "content",
@@ -14705,20 +15118,24 @@ mod tests {
         .await;
         let sha = Oid::from_bytes(&[1; 20]).unwrap();
         fs.set_graph_commits(
-            Path::new("/project/.git"),
+            Path::new(util::path!("/project/.git")),
             vec![Arc::new(InitialGraphCommitData {
                 sha,
                 parents: smallvec![],
                 ref_names: Vec::new(),
             })],
         );
-        fs.set_head_for_repo(Path::new("/project/.git"), &[], sha.to_string());
+        fs.set_head_for_repo(
+            Path::new(util::path!("/project/.git")),
+            &[],
+            sha.to_string(),
+        );
         fs.set_status_for_repo(
-            Path::new("/project/.git"),
+            Path::new(util::path!("/project/.git")),
             &[("file.txt", StatusCode::Modified.worktree())],
         );
 
-        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
         cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
@@ -14747,7 +15164,7 @@ mod tests {
 
         git_graph.update(cx, |graph, cx| {
             assert_eq!(graph.uncommitted_entries(cx).len(), 1);
-            assert!(graph.graph_data.has_uncommitted_row);
+            assert_eq!(graph.graph_data.uncommitted_row_count, 1);
             assert_eq!(
                 graph.graph_data.commits.len(),
                 2,
@@ -16428,5 +16845,87 @@ mod tests {
             ],
             "the opened worktree stays listed under its main checkout"
         );
+    }
+
+    #[gpui::test]
+    async fn test_other_worktrees_get_their_own_uncommitted_rows(cx: &mut TestAppContext) {
+        let (git_graph, _project, sha, cx) = graph_with_linked_worktrees(cx).await;
+        let feature_path = PathBuf::from(util::path!("/worktrees/feature"));
+
+        git_graph.update(cx, |graph, cx| {
+            assert_eq!(
+                graph.graph_data.uncommitted_rows,
+                vec![
+                    UncommittedRow {
+                        worktree: None,
+                        parent: Some(sha),
+                    },
+                    UncommittedRow {
+                        worktree: Some(feature_path.clone()),
+                        parent: Some(sha),
+                    },
+                ],
+                "the dirty worktree gets a row after the graph's own; the one whose folder is gone does not"
+            );
+            assert_eq!(graph.graph_data.uncommitted_row_count, 2);
+            assert_eq!(
+                graph.graph_data.commits.len(),
+                3,
+                "both rows sit above the one commit"
+            );
+            assert_eq!(
+                graph.worktree_changed_file_count(&feature_path, cx),
+                1,
+                "the worktree's untracked file is counted by `git status`"
+            );
+            assert!(
+                graph.repository_at(&feature_path, cx).is_none(),
+                "counting doesn't open the worktree"
+            );
+            assert!(graph.uncommitted_selected);
+            assert_eq!(graph.selected_uncommitted_row, 0);
+            assert!(graph.selected_rows().contains(0));
+            assert!(!graph.selected_rows().contains(1));
+
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+            assert!(graph.uncommitted_selected);
+            assert_eq!(graph.selected_uncommitted_row, 1);
+            assert!(graph.selected_rows().contains(1));
+            assert!(!graph.selected_rows().contains(0));
+        });
+        cx.run_until_parked();
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            let repository = graph
+                .panel_repository(cx)
+                .expect("selecting the row opens the worktree's repository");
+            assert_eq!(
+                repository.read(cx).work_directory_abs_path.as_ref(),
+                feature_path.as_path()
+            );
+            assert!(
+                graph.get_repository(cx).is_some_and(|repository| {
+                    repository.read(cx).work_directory_abs_path.as_ref()
+                        == Path::new(util::path!("/project"))
+                }),
+                "the graph stays on its own repository"
+            );
+            assert_eq!(
+                graph.graph_data.uncommitted_rows.len(),
+                2,
+                "the row stays, now counted from the opened repository"
+            );
+            assert_eq!(graph.worktree_changed_file_count(&feature_path, cx), 1);
+
+            graph.select_prev(&SelectPrevious, window, cx);
+            assert!(graph.uncommitted_selected);
+            assert_eq!(graph.selected_uncommitted_row, 0);
+
+            graph.select_next(&SelectNext, window, cx);
+            assert_eq!(graph.selected_uncommitted_row, 1);
+            graph.select_next(&SelectNext, window, cx);
+            assert!(!graph.uncommitted_selected);
+            assert_eq!(graph.selected_entry_idx, Some(2));
+        });
     }
 }
