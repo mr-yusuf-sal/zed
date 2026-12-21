@@ -2110,6 +2110,28 @@ fn worktree_label(
     }
 }
 
+/// The chip of another worktree's uncommitted row: its name, with its branch
+/// after it when it has one ("incapon-z1 \u{b7} focus-z1"). A detached worktree
+/// goes by its name alone.
+fn worktree_chip_label(
+    worktree: &GitWorktree,
+    name_anchor_path: Option<&Path>,
+    path_style: PathStyle,
+) -> SharedString {
+    let name = if worktree.is_main {
+        path_style
+            .file_name(&worktree.path)
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| worktree.path.display().to_string())
+    } else {
+        worktree.directory_name(name_anchor_path, path_style)
+    };
+    match worktree.branch_name() {
+        Some(branch_name) => format!("{name} \u{b7} {branch_name}").into(),
+        None => name.into(),
+    }
+}
+
 /// What the chips show ahead of the repository while a git command that
 /// deletes, moves or checks out a ref runs: the reload that shows its real
 /// effect only comes after the command and a scan. Taken back when the
@@ -3430,11 +3452,14 @@ impl GitGraph {
     /// Renders a ref chip for the commit at `commit_idx`. Chips get a
     /// right-click handler that opens a ref-specific context menu, so that
     /// custom commands can be resolved against the clicked ref.
+    /// `as_remote` draws the checked-out branch's chip on HEAD's commit as the
+    /// remote it matches, for when its own chip is on the uncommitted row.
     fn render_ref_chip(
         &self,
         badge: &RefBadge,
         accent_color: gpui::Hsla,
         is_head: bool,
+        as_remote: bool,
         worktree: Option<&GraphWorktree>,
         commit_idx: usize,
         background: gpui::Hsla,
@@ -3475,24 +3500,32 @@ impl GitGraph {
                 Chip::new(display_name)
                     .label_size(LabelSize::Small)
                     .truncate()
-                    .when_some(remotes_tooltip, |chip, remotes_tooltip| {
-                        chip.end_slot(
-                            div()
-                                .id("remotes")
-                                .flex_none()
-                                .child(
-                                    Icon::new(IconName::Server)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                                .tooltip(Tooltip::text(remotes_tooltip)),
-                        )
-                    })
+                    .when_some(
+                        remotes_tooltip.filter(|_| !as_remote),
+                        |chip, remotes_tooltip| {
+                            chip.end_slot(
+                                div()
+                                    .id("remotes")
+                                    .flex_none()
+                                    .child(
+                                        Icon::new(IconName::Server)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                    .tooltip(Tooltip::text(remotes_tooltip)),
+                            )
+                        },
+                    )
                     .map(|chip| {
                         if is_head {
                             chip.icon(IconName::Check)
                                 .bg_color(background.blend(accent_color.opacity(0.25)))
                                 .border_color(accent_color.opacity(0.5))
+                        } else if as_remote {
+                            chip.icon(IconName::Server)
+                                .icon_color(Color::Custom(accent_color))
+                                .bg_color(background.blend(accent_color.opacity(0.08)))
+                                .border_color(accent_color.opacity(0.25))
                         } else if is_in_worktree {
                             chip.icon(IconName::GitWorktree)
                                 .icon_color(Color::Custom(accent_color))
@@ -6231,6 +6264,82 @@ impl GitGraph {
                 )
             })
             .unwrap_or_else(|| path.display().to_string().into())
+    }
+
+    /// The chip an uncommitted row shows in the refs column, with whether it is
+    /// the checked-out branch: that branch, with the check, on the graph's own
+    /// row, and the worktree's name on another worktree's row.
+    fn uncommitted_row_chip(&self, idx: usize, cx: &App) -> Option<(SharedString, bool)> {
+        if !self.is_uncommitted_row(idx) {
+            return None;
+        }
+        let row = self.graph_data.uncommitted_rows.get(idx)?;
+        let repository = self.get_repository(cx)?;
+        let repository = repository.read(cx);
+        match &row.worktree {
+            None => repository
+                .branch
+                .as_ref()
+                .map(|branch| (SharedString::from(branch.name().to_string()), true)),
+            Some(path) => repository
+                .linked_worktrees()
+                .iter()
+                .find(|worktree| worktree.path.as_path() == path.as_path())
+                .map(|worktree| {
+                    let label = worktree_chip_label(
+                        worktree,
+                        repository.main_worktree_abs_path(),
+                        repository.path_style,
+                    );
+                    (label, false)
+                }),
+        }
+    }
+
+    /// Whether the checked-out branch's chip is on the graph's own uncommitted
+    /// row rather than on HEAD's commit.
+    fn checked_out_branch_on_uncommitted_row(&self, cx: &App) -> bool {
+        self.uncommitted_row_chip(0, cx)
+            .is_some_and(|(_, is_current)| is_current)
+    }
+
+    fn render_uncommitted_row_chip(
+        label: SharedString,
+        is_current: bool,
+        accent_color: gpui::Hsla,
+        background: gpui::Hsla,
+        row: usize,
+    ) -> AnyElement {
+        let tooltip_text = if is_current {
+            SharedString::from(format!(
+                "{label}\nChecked out here, with uncommitted changes"
+            ))
+        } else {
+            SharedString::from(format!("Worktree {label}"))
+        };
+        div()
+            .id(("git-graph-uncommitted-chip", row))
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                Chip::new(label)
+                    .label_size(LabelSize::Small)
+                    .truncate()
+                    .map(|chip| {
+                        if is_current {
+                            chip.icon(IconName::Check)
+                                .bg_color(background.blend(accent_color.opacity(0.25)))
+                                .border_color(accent_color.opacity(0.5))
+                        } else {
+                            chip.icon(IconName::GitWorktree)
+                                .icon_color(Color::Custom(accent_color))
+                                .bg_color(background.blend(accent_color.opacity(0.08)))
+                                .border_color(accent_color.opacity(0.25))
+                        }
+                    }),
+            )
+            .tooltip(move |_window, cx| Tooltip::simple(tooltip_text.clone(), cx))
+            .into_any_element()
     }
 
     /// Adds, removes or moves the uncommitted rows when a working tree becomes
@@ -9567,6 +9676,7 @@ impl GitGraph {
                                         badge,
                                         accent_color,
                                         is_head,
+                                        false,
                                         Self::worktree_for_ref(
                                             &badge.decoration,
                                             &commit_worktrees,
@@ -10032,6 +10142,9 @@ impl GitGraph {
             ..(last_visible_row).min(loaded_commit_count);
         let rows = self.graph_data.commits[viewport_range.clone()].to_vec();
         let worktree_commits: HashSet<Oid> = self.worktrees_by_commit(cx).into_keys().collect();
+        let uncommitted_chip_rows: HashSet<usize> = (0..self.graph_data.uncommitted_row_count)
+            .filter(|row| self.uncommitted_row_chip(*row, cx).is_some())
+            .collect();
         let commit_lines = self.graph_data.lines_crossing(&viewport_range);
 
         let mut lines: BTreeMap<usize, Vec<_>> = BTreeMap::new();
@@ -10108,7 +10221,9 @@ impl GitGraph {
                             .iter()
                             .any(|name| !Self::is_hidden_decoration(name));
                         if paint_ref_connectors
-                            && (has_badge || worktree_commits.contains(&row.data.sha))
+                            && (has_badge
+                                || worktree_commits.contains(&row.data.sha)
+                                || uncommitted_chip_rows.contains(&absolute_row_idx))
                         {
                             paint_dashed_connector(
                                 bounds.origin.x,
@@ -10407,24 +10522,72 @@ impl GitGraph {
 
         let mut worktrees_by_commit = self.worktrees_by_commit(cx);
         let mut stashes_by_commit = self.stashes_by_commit(cx);
+        let head_on_uncommitted_row = self.checked_out_branch_on_uncommitted_row(cx);
         for absolute_idx in viewport_range {
             let Some(commit) = self.graph_data.commits.get(absolute_idx) else {
                 continue;
             };
+            let visible_row_idx = absolute_idx - first_visible_row;
+            let top = visible_row_idx as f32 * row_height - vertical_scroll_offset;
+            let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
+            if let Some((label, is_current)) = self.uncommitted_row_chip(absolute_idx, cx) {
+                elements.push(
+                    div()
+                        .absolute()
+                        .top(top)
+                        .left_0()
+                        .w_full()
+                        .h(row_height)
+                        .child(
+                            h_flex()
+                                .h_full()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_start()
+                                .gap_1()
+                                .pl_1p5()
+                                .child(Self::render_uncommitted_row_chip(
+                                    label,
+                                    is_current,
+                                    accent_color,
+                                    background,
+                                    absolute_idx,
+                                ))
+                                .when(show_connector, |this| {
+                                    this.child(Self::render_dashed_connector(
+                                        accent_color.opacity(0.5),
+                                    ))
+                                }),
+                        )
+                        .into_any_element(),
+                );
+                continue;
+            }
             let worktrees = worktrees_by_commit
                 .remove(&commit.data.sha)
                 .unwrap_or_default();
             let stash = stashes_by_commit.remove(&commit.data.sha);
-            // The uncommitted row has no refs of its own: the checked-out branch
-            // stays on the commit it points at, grouped with its remotes there.
             let ref_names = self.shown_ref_names(commit.data.sha, &commit.data.ref_names);
-            let ref_badges = Self::ref_badges(&ref_names, &known_remotes);
+            let mut ref_badges = Self::ref_badges(&ref_names, &known_remotes);
+            // With the checked-out branch's chip on the uncommitted row, HEAD's
+            // commit shows the remote it matches, or nothing for the branch
+            // when no remote is on that commit.
+            let mut head_as_remote = false;
+            if head_on_uncommitted_row
+                && let Some(index) = ref_badges.iter().position(|badge| {
+                    Self::is_head_ref(badge.decoration.as_ref(), &head_branch_name)
+                })
+            {
+                if ref_badges[index].remotes.is_empty() {
+                    ref_badges.remove(index);
+                } else {
+                    head_as_remote = true;
+                }
+            }
             if ref_badges.is_empty() && worktrees.is_empty() && stash.is_none() {
                 continue;
             }
-            let visible_row_idx = absolute_idx - first_visible_row;
-            let top = visible_row_idx as f32 * row_height - vertical_scroll_offset;
-            let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
 
             // A row shows a single chip plus a "+N" counter for its other refs
             // and worktrees, so the chip keeps the column's width instead of
@@ -10440,7 +10603,8 @@ impl GitGraph {
                 self.render_ref_chip(
                     badge,
                     accent_color,
-                    *is_head,
+                    *is_head && !head_as_remote,
+                    *is_head && head_as_remote,
                     primary_worktree,
                     absolute_idx,
                     background,
@@ -16714,6 +16878,7 @@ mod tests {
             })],
         );
         fs.set_head_for_repo(dot_git, &[], sha.to_string());
+        fs.set_branch_name(dot_git, Some("main"));
         for (path, branch) in [
             (util::path!("/worktrees/feature"), "feature"),
             (util::path!("/worktrees/gone"), "gone"),
@@ -16886,6 +17051,19 @@ mod tests {
             assert_eq!(graph.selected_uncommitted_row, 0);
             assert!(graph.selected_rows().contains(0));
             assert!(!graph.selected_rows().contains(1));
+
+            assert_eq!(
+                graph.uncommitted_row_chip(0, cx),
+                Some(("main".into(), true)),
+                "the checked-out branch's chip, with its check, is on the graph's own row"
+            );
+            assert!(graph.checked_out_branch_on_uncommitted_row(cx));
+            assert_eq!(
+                graph.uncommitted_row_chip(1, cx),
+                Some(("feature \u{b7} feature".into(), false)),
+                "another worktree's row shows the worktree and its branch, without a check"
+            );
+            assert_eq!(graph.uncommitted_row_chip(2, cx), None, "commits get no such chip");
 
             graph.select_entry(1, ScrollStrategy::Nearest, cx);
             assert!(graph.uncommitted_selected);
