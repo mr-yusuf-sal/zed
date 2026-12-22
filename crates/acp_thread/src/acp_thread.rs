@@ -6,6 +6,7 @@ mod connection;
 pub mod content;
 mod diff;
 pub mod elicitation;
+mod fork_cursors;
 mod mention;
 pub mod notices;
 pub mod prompt_capabilities;
@@ -3880,6 +3881,7 @@ pub struct AcpThread {
     reported_usage: Option<ReportedTokenUsage>,
     token_usage: Option<TokenUsage>,
     usage_meta: Option<acp_v2::Meta>,
+    fork_cursors: fork_cursors::ForkCursors,
     cost: Option<SessionCost>,
     prompt_capabilities: acp_v2::PromptCapabilities,
     available_commands: Vec<acp_v2::AvailableCommand>,
@@ -4234,6 +4236,7 @@ impl AcpThread {
             connection,
             token_usage: None,
             usage_meta: None,
+            fork_cursors: Default::default(),
             cost: None,
             prompt_capabilities,
             available_commands: Vec::new(),

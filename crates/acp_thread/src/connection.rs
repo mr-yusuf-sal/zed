@@ -195,6 +195,24 @@ pub trait AgentConnection {
         )))
     }
 
+    /// Whether this agent can copy part of a session into a new one.
+    fn supports_fork_session(&self) -> bool {
+        false
+    }
+
+    /// Copy a session's history before a cursor into a new session, and return the new
+    /// session's ID. The source session is left as it is.
+    fn fork_session(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _cursor_id: acp_v2::CursorId,
+        _project: &Entity<Project>,
+        _work_dirs: &PathList,
+        _cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        Task::ready(Err(anyhow::Error::msg("Forking sessions is not supported")))
+    }
+
     /// Whether this agent supports showing session history.
     fn supports_session_history(&self) -> bool {
         self.supports_load_session() || self.supports_resume_session()
@@ -1040,6 +1058,7 @@ mod test_support {
         next_truncate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
         close_session_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
+        fork_session_calls: Arc<Mutex<Vec<(acp_v2::SessionId, acp_v2::CursorId)>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         shutdown_calls: Arc<AtomicUsize>,
@@ -1048,6 +1067,7 @@ mod test_support {
         supports_retry: bool,
         supports_load_session: bool,
         supports_close_session: bool,
+        supports_fork_session: bool,
         announces_subagents: bool,
         close_sessions_on_release: bool,
         supports_set_title: bool,
@@ -1089,6 +1109,7 @@ mod test_support {
                 next_truncate: Default::default(),
                 close_session_calls: Default::default(),
                 next_close_responses: Default::default(),
+                fork_session_calls: Default::default(),
                 set_title_calls: Default::default(),
                 cancel_calls: Default::default(),
                 shutdown_calls: Default::default(),
@@ -1099,6 +1120,7 @@ mod test_support {
                 supports_retry: false,
                 supports_load_session: false,
                 supports_close_session: false,
+                supports_fork_session: false,
                 announces_subagents: false,
                 close_sessions_on_release: true,
                 supports_set_title: true,
@@ -1276,6 +1298,15 @@ mod test_support {
             self
         }
 
+        pub fn with_supports_fork_session(mut self, supports_fork_session: bool) -> Self {
+            self.supports_fork_session = supports_fork_session;
+            self
+        }
+
+        pub fn fork_session_calls(&self) -> Vec<(acp_v2::SessionId, acp_v2::CursorId)> {
+            self.fork_session_calls.lock().clone()
+        }
+
         pub fn with_supports_truncate(mut self, supports_truncate: bool) -> Self {
             self.supports_truncate = supports_truncate;
             self
@@ -1403,6 +1434,24 @@ mod test_support {
 
         fn supports_close_session(&self) -> bool {
             self.supports_close_session
+        }
+
+        fn supports_fork_session(&self) -> bool {
+            self.supports_fork_session
+        }
+
+        fn fork_session(
+            &self,
+            session_id: &acp_v2::SessionId,
+            cursor_id: acp_v2::CursorId,
+            _project: &Entity<Project>,
+            _work_dirs: &PathList,
+            _cx: &mut App,
+        ) -> Task<Result<acp_v2::SessionId>> {
+            self.fork_session_calls
+                .lock()
+                .push((session_id.clone(), cursor_id));
+            Task::ready(Ok(acp_v2::SessionId::new(format!("{session_id}-fork"))))
         }
 
         fn announces_subagents(&self) -> bool {

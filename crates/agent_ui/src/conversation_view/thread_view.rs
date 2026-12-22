@@ -1036,6 +1036,7 @@ pub struct ThreadView {
     pub resumed_without_history: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     pub _cancel_task: Option<Task<()>>,
+    fork_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     _draft_resolve_task: Option<Task<()>>,
     _sandbox_status_refresh_task: Option<Task<()>>,
@@ -1599,6 +1600,7 @@ impl ThreadView {
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
+            fork_task: None,
             _save_task: None,
             _draft_resolve_task: None,
             _sandbox_status_refresh_task: None,
@@ -2902,6 +2904,76 @@ impl ThreadView {
             .log_err();
         })
         .detach();
+    }
+
+    /// Copies the conversation before `entry_ix` into a new thread and opens it, with `prompt`
+    /// in its message editor. This thread stays as it is.
+    pub(crate) fn fork_thread_before(
+        &mut self,
+        entry_ix: usize,
+        prompt: Option<Vec<acp_v2::ContentBlock>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fork_task.is_some() {
+            return;
+        }
+        let thread = self.thread.read(cx);
+        let Some(cursor_id) = thread.fork_cursor_before(entry_ix) else {
+            return;
+        };
+        let (Some(server_view), Some(project)) =
+            (self.server_view.upgrade(), self.project.upgrade())
+        else {
+            return;
+        };
+        let Some(work_dirs) = thread.work_dirs().cloned() else {
+            self.handle_thread_error(anyhow!("This thread has no working directory"), cx);
+            return;
+        };
+        let connection = thread.connection().clone();
+        let session_id = thread.session_id().clone();
+        let title = thread
+            .title()
+            .map(|title| SharedString::from(format!("{title} (fork)")));
+        let agent = server_view.read(cx).agent_key().clone();
+        let workspace = self.workspace.clone();
+        let fork = connection.fork_session(&session_id, cursor_id, &project, &work_dirs, cx);
+        self.fork_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                let session_id = fork.await?;
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let panel = workspace
+                        .panel::<AgentPanel>(cx)
+                        .context("The agent panel is not available")?;
+                    panel.update(cx, |panel, cx| {
+                        panel.open_forked_thread(
+                            agent,
+                            session_id,
+                            work_dirs,
+                            title,
+                            prompt.map(|blocks| AgentInitialContent::ContentBlock {
+                                blocks,
+                                auto_submit: false,
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
+                    anyhow::Ok(())
+                })?
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.fork_task = None;
+                if let Err(error) = result {
+                    this.handle_thread_error(error, cx);
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
     }
 
     pub(crate) fn handle_thread_error(
@@ -8303,6 +8375,34 @@ impl ThreadView {
                     .iter()
                     .all(acp_thread::content::can_convert_to_v1);
                 let is_editable = can_rewind && source_is_representable;
+                let fork_button = self
+                    .thread
+                    .read(cx)
+                    .fork_cursor_before(entry_ix)
+                    .is_some()
+                    .then(|| {
+                        IconButton::new(("fork_before_message", entry_ix), IconName::GitBranchPlus)
+                            .icon_size(IconSize::XSmall)
+                            .icon_color(Color::Muted)
+                            .disabled(self.fork_task.is_some())
+                            .tooltip(|_, cx| {
+                                Tooltip::with_meta(
+                                    "Fork Before This Message",
+                                    None,
+                                    "Opens a new thread with this message ready to edit",
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let prompt = match this.thread.read(cx).entries().get(entry_ix) {
+                                    Some(AgentThreadEntry::UserMessage(message)) => {
+                                        Some(message.content.source_blocks().to_vec())
+                                    }
+                                    _ => None,
+                                };
+                                this.fork_thread_before(entry_ix, prompt, window, cx);
+                            }))
+                    });
                 let agent_name = if is_subagent {
                     "subagents".into()
                 } else {
@@ -8311,6 +8411,7 @@ impl ThreadView {
 
                 v_flex()
                     .id(("user_message", entry_ix))
+                    .group("user_message")
                     .map(|this| {
                         if is_first_indented {
                             this.pt_0p5()
@@ -8359,6 +8460,26 @@ impl ThreadView {
                                     .text_xs()
                                     .child(editor.clone().into_any_element())
                             )
+                            .when_some(fork_button, |this, button| {
+                                this.child(
+                                    h_flex()
+                                        .debug_selector(move || {
+                                            format!("fork-before-message-{entry_ix}")
+                                        })
+                                        .absolute()
+                                        // Stays inside the hover group, or moving to the button would hide it.
+                                        .top_neg_2()
+                                        // Leaves room for the editing controls in the corner.
+                                        .right_16()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(cx.theme().colors().border)
+                                        .bg(cx.theme().colors().editor_background)
+                                        .overflow_hidden()
+                                        .visible_on_hover("user_message")
+                                        .child(button),
+                                )
+                            })
                             .when(editor_focus, |this| {
                                 let base_container = h_flex()
                                     .absolute()
@@ -8947,6 +9068,26 @@ impl ThreadView {
                 },
             );
 
+        let turn_end_ix = thread.read(cx).turn_end_index(entry_ix);
+        let fork_button = thread
+            .read(cx)
+            .fork_cursor_before(turn_end_ix)
+            .is_some()
+            .then(|| {
+                div()
+                    .debug_selector(move || format!("fork-after-response-{entry_ix}"))
+                    .child(
+                        IconButton::new(("fork_after_response", entry_ix), IconName::GitBranchPlus)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .disabled(self.fork_task.is_some())
+                            .tooltip(Tooltip::text("Fork From Here"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.fork_thread_before(turn_end_ix, None, window, cx);
+                            })),
+                    )
+            });
+
         let scroll_to_recent_user_prompt = IconButton::new(
             ("scroll_to_recent_user_prompt", entry_ix),
             IconName::UserArrowUp,
@@ -9087,6 +9228,7 @@ impl ThreadView {
             )
             .when_some(feedback_buttons, |this, buttons| this.child(buttons))
             .when_some(copy_response_button, |this, button| this.child(button))
+            .when_some(fork_button, |this, button| this.child(button))
             .child(scroll_to_recent_user_prompt)
             .when_some(scroll_to_top, |this, button| this.child(button))
             .into_any_element()
@@ -9845,6 +9987,23 @@ impl ThreadView {
                             }
                         });
 
+                    let turn_end_ix = this.thread.read(cx).turn_end_index(entry_ix);
+                    let fork_from_here = this
+                        .thread
+                        .read(cx)
+                        .fork_cursor_before(turn_end_ix)
+                        .is_some()
+                        .then(|| {
+                            ContextMenuEntry::new("Fork From Here").handler({
+                                let entity = entity.clone();
+                                move |window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.fork_thread_before(turn_end_ix, None, window, cx);
+                                    });
+                                }
+                            })
+                        });
+
                     let scroll_item = if is_at_top {
                         ContextMenuEntry::new("Scroll to Bottom").handler({
                             let entity = entity.clone();
@@ -9906,6 +10065,7 @@ impl ThreadView {
                             )
                         })
                         .item(copy_this_agent_response)
+                        .when_some(fork_from_here, |menu, item| menu.item(item))
                         .separator()
                         .item(scroll_item)
                         .item(open_thread_as_markdown)

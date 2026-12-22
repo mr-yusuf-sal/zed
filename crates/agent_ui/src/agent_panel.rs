@@ -1882,6 +1882,31 @@ impl AgentPanel {
         self.set_base_view(thread.into(), focus, window, cx);
     }
 
+    /// Opens a session that was just forked from another one as a thread of its own.
+    pub(crate) fn open_forked_thread(
+        &mut self,
+        agent: Agent,
+        session_id: acp_v2::SessionId,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        initial_content: Option<AgentInitialContent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let thread = self.create_agent_thread_with_server_for_external_session(
+            agent,
+            None,
+            session_id,
+            Some(work_dirs),
+            title,
+            initial_content,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        self.set_base_view(thread.into(), true, window, cx);
+    }
+
     pub(crate) fn context_server_registry(&self) -> &Entity<ContextServerRegistry> {
         &self.context_server_registry
     }
@@ -11785,6 +11810,142 @@ mod tests {
                 "reopening an already-visible session should keep the thread usable"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_fork_opens_a_new_thread_and_keeps_the_source(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_supports_fork_session(true);
+        panel.update(&mut cx, |panel, cx| {
+            panel.connection_store.update(cx, |store, cx| {
+                store.restart_connection(
+                    Agent::Stub,
+                    Rc::new(StubAgentServer::new(connection.clone())),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.external_thread(
+                Some(Agent::Stub),
+                None,
+                None,
+                None,
+                None,
+                true,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let source_session_id = active_session_id(&panel, &cx);
+        let source_view = panel
+            .read_with(&cx, |panel, cx| panel.active_thread_view(cx))
+            .expect("source view");
+        let source = source_view.read_with(&cx, |view, _| view.thread.clone());
+        // The view tracks entries by events, so each one has to arrive on its own.
+        for turn in ["1", "2"] {
+            source.update(&mut cx, |thread, cx| {
+                thread
+                    .upsert_user_message(
+                        acp_v2::UserMessage::new(format!("user-{turn}"))
+                            .content(vec![format!("question {turn}").into()]),
+                        cx,
+                    )
+                    .expect("user message");
+            });
+            source.update(&mut cx, |thread, cx| {
+                thread
+                    .upsert_assistant_message(
+                        acp_v2::AgentMessage::new(format!("answer-{turn}"))
+                            .content(vec![format!("answer {turn}").into()]),
+                        cx,
+                    )
+                    .expect("answer");
+            });
+        }
+        source.update(&mut cx, |thread, cx| {
+            let fork =
+                acp_v2::CursorCapabilities::new().fork(acp_v2::CursorForkCapabilities::new());
+            thread.update_cursor(
+                acp_v2::CursorUpdate::new("before-2")
+                    .anchor(acp_v2::CursorAnchor::UserMessage(
+                        acp_v2::CursorMessageAnchor::new(
+                            "user-2",
+                            acp_v2::CursorAnchorPosition::Before,
+                        ),
+                    ))
+                    .capabilities(fork.clone()),
+                cx,
+            );
+            thread.update_cursor(
+                acp_v2::CursorUpdate::new("after-2")
+                    .anchor(acp_v2::CursorAnchor::AgentMessage(
+                        acp_v2::CursorMessageAnchor::new(
+                            "answer-2",
+                            acp_v2::CursorAnchorPosition::After,
+                        ),
+                    ))
+                    .capabilities(fork),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        for (selector, entry_ix, cursor_id, prompt) in [
+            ("fork-before-message-2", 2, "before-2", "question 2"),
+            ("fork-after-response-3", 4, "after-2", ""),
+        ] {
+            // Selectors are only recorded in debug builds.
+            if cfg!(debug_assertions) {
+                let bounds = cx.debug_bounds(selector).expect(selector);
+                cx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::default());
+                cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            } else {
+                source_view.update_in(&mut cx, |view, window, cx| {
+                    let blocks = (!prompt.is_empty()).then(|| vec![prompt.into()]);
+                    view.fork_thread_before(entry_ix, blocks, window, cx);
+                });
+            }
+            cx.run_until_parked();
+
+            assert_eq!(
+                connection.fork_session_calls().last(),
+                Some(&(source_session_id.clone(), cursor_id.into())),
+            );
+            assert_eq!(
+                active_session_id(&panel, &cx),
+                acp_v2::SessionId::new(format!("{source_session_id}-fork")),
+            );
+            let forked_view = panel
+                .read_with(&cx, |panel, cx| panel.active_thread_view(cx))
+                .expect("forked view");
+            assert_eq!(
+                forked_view.read_with(&cx, |view, cx| view.message_editor.read(cx).text(cx)),
+                prompt,
+            );
+            source.read_with(&cx, |thread, _| assert_eq!(thread.entries().len(), 4));
+
+            let source_conversation = source_view
+                .read_with(&cx, |view, _| view.server_view.upgrade())
+                .expect("source conversation is retained");
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.set_base_view(
+                    BaseView::AgentThread {
+                        conversation_view: source_conversation,
+                    },
+                    true,
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]
