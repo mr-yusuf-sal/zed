@@ -593,6 +593,7 @@ fn snapshot_worktrees(repository: &RepositorySnapshot) -> Option<Vec<GitWorktree
             .unwrap_or_default(),
         is_main: !repository.is_linked_worktree(),
         is_bare: false,
+        locked: None,
     };
     Some(
         std::iter::once(current_worktree)
@@ -721,6 +722,7 @@ async fn load_delta_checkouts(
                             sha: SharedString::default(),
                             is_main: false,
                             is_bare: false,
+                            locked: None,
                         },
                         Some(repo_identity_path(source_common_dir, path_style)),
                         None,
@@ -2867,6 +2869,7 @@ mod tests {
             sha: "8166e3d".into(),
             is_main: false,
             is_bare: false,
+            locked: None,
         };
         let worktrees = [worktree.clone()];
         let name_anchor = worktree_name_anchor(&worktrees, Some(Path::new("/repos/zed")));
@@ -3075,6 +3078,7 @@ mod tests {
                     sha: "deadbeef".into(),
                     is_main: false,
                     is_bare: false,
+                    locked: None,
                 })
                 .collect();
             });
@@ -3172,6 +3176,7 @@ mod tests {
                         sha: "deadbeef".into(),
                         is_main: false,
                         is_bare: false,
+                        locked: None,
                     })
                     .collect();
                     picker.delegate.update_matches("same".into(), window, cx)
@@ -3648,6 +3653,7 @@ mod tests {
             sha: "deadbeef".into(),
             is_main,
             is_bare: false,
+            locked: None,
         };
         let delta_clone_path = Path::new("/store/clones/thread-alpha/repo.git");
         let names = [

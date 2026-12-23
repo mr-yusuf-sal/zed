@@ -774,6 +774,7 @@ impl GitRepository for FakeGitRepository {
                     sha: head_sha.into(),
                     is_main: true,
                     is_bare: false,
+                    locked: None,
                 });
                 (main_worktree, state.refs.clone())
             })?;
@@ -813,6 +814,11 @@ impl GitRepository for FakeGitRepository {
                         sha: sha.into(),
                         is_main: false,
                         is_bare: false,
+                        locked: fs
+                            .load(&entry_path.join("locked"))
+                            .await
+                            .ok()
+                            .map(|reason| reason.trim().to_string().into()),
                     });
                 }
             }

@@ -9982,6 +9982,7 @@ mod tests {
                 sha: "aaa".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;

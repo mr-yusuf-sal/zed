@@ -1057,6 +1057,7 @@ mod tests {
                 sha: "abc123".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;
@@ -1144,6 +1145,7 @@ mod tests {
                 sha: "abc123".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;
@@ -1208,6 +1210,7 @@ mod tests {
                 sha: "abc123".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;
@@ -1288,6 +1291,7 @@ mod tests {
                 sha: "abc123".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;
@@ -1311,6 +1315,7 @@ mod tests {
                 sha: "def456".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;
@@ -1394,6 +1399,7 @@ mod tests {
                 sha: "abc123".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;
@@ -1476,6 +1482,7 @@ mod tests {
                 sha: "abc123".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;
@@ -1564,6 +1571,7 @@ mod tests {
                 sha: "abc123".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;
@@ -1677,6 +1685,7 @@ mod tests {
                 sha: "abc123".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             },
         )
         .await;

@@ -12132,6 +12132,8 @@ fn proto_to_worktree(proto: &proto::Worktree) -> git::repository::Worktree {
         sha: proto.sha.clone().into(),
         is_main: proto.is_main,
         is_bare: proto.is_bare,
+        // The message has no field for it.
+        locked: None,
     }
 }
 

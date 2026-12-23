@@ -272,6 +272,9 @@ pub struct Worktree {
     pub sha: SharedString,
     pub is_main: bool,
     pub is_bare: bool,
+    /// The reason given to `git worktree lock`, empty when there was none, or
+    /// `None` for a worktree that isn't locked. Not known for remote projects.
+    pub locked: Option<SharedString>,
 }
 
 /// Describes how a new worktree should choose or create its checked-out HEAD.
@@ -369,6 +372,7 @@ pub fn parse_worktrees_from_str<T: AsRef<str>>(
         let mut ref_name = None;
 
         let mut is_bare = false;
+        let mut locked = None;
 
         for line in entry.lines() {
             let line = line.trim();
@@ -383,8 +387,12 @@ pub fn parse_worktrees_from_str<T: AsRef<str>>(
                 ref_name = Some(rest.to_string());
             } else if line == "bare" {
                 is_bare = true;
+            } else if line == "locked" {
+                locked = Some(String::new());
+            } else if let Some(reason) = line.strip_prefix("locked ") {
+                locked = Some(reason.to_string());
             }
-            // Ignore other lines: detached, locked, prunable, etc.
+            // Ignore other lines: detached, prunable, etc.
         }
 
         if let (Some(path), Some(sha)) = (path, sha) {
@@ -397,6 +405,7 @@ pub fn parse_worktrees_from_str<T: AsRef<str>>(
                 sha: sha.into(),
                 is_main,
                 is_bare,
+                locked: locked.map(Into::into),
             });
         }
     }
@@ -6805,6 +6814,7 @@ mod tests {
                 sha: "8166e3d".into(),
                 is_main: false,
                 is_bare: false,
+                locked: None,
             };
 
             assert_eq!(
@@ -6873,24 +6883,30 @@ mod tests {
         assert!(!result[1].is_main);
         assert!(!result[1].is_bare);
 
-        // Extra porcelain lines (locked, prunable) should be ignored
+        // Locked with and without a reason; other extra lines (prunable) are ignored
         let input = "worktree /home/user/project\nHEAD abc123\nbranch refs/heads/main\n\n\
                       worktree /home/user/locked-wt\nHEAD def456\nbranch refs/heads/locked-branch\nlocked\n\n\
+                      worktree /home/user/agent-wt\nHEAD def456\nbranch refs/heads/agent-branch\nlocked claude agent (pid 42)\n\n\
                       worktree /home/user/prunable-wt\nHEAD 789aaa\nbranch refs/heads/prunable-branch\nprunable\n\n";
         let result = parse_worktrees_from_str(input, Some(Path::new("/home/user/project")));
-        assert_eq!(result.len(), 3);
+        assert_eq!(result.len(), 4);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
         assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
         assert!(result[0].is_main);
+        assert_eq!(result[0].locked, None);
         assert_eq!(result[1].path, PathBuf::from("/home/user/locked-wt"));
+        assert_eq!(result[1].locked, Some("".into()));
         assert_eq!(result[1].ref_name, Some("refs/heads/locked-branch".into()));
         assert!(!result[1].is_main);
-        assert_eq!(result[2].path, PathBuf::from("/home/user/prunable-wt"));
+        assert_eq!(result[2].path, PathBuf::from("/home/user/agent-wt"));
+        assert_eq!(result[2].locked, Some("claude agent (pid 42)".into()));
+        assert_eq!(result[3].path, PathBuf::from("/home/user/prunable-wt"));
         assert_eq!(
-            result[2].ref_name,
+            result[3].ref_name,
             Some("refs/heads/prunable-branch".into())
         );
-        assert!(!result[2].is_main);
+        assert!(!result[3].is_main);
+        assert_eq!(result[3].locked, None);
 
         // Leading/trailing whitespace on lines should be tolerated
         let input =
@@ -7078,6 +7094,7 @@ mod tests {
             sha: "abc123".into(),
             is_main: false,
             is_bare,
+            locked: None,
         };
         let indices = [
             (

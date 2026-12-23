@@ -21,7 +21,7 @@ use collections::{BTreeMap, BTreeSet, HashMap, HashSet, IndexSet};
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use file_icons::FileIcons;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _, future::Shared};
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
@@ -2341,7 +2341,10 @@ pub struct GitGraph {
     /// repository to stage and commit in for each. The project only keeps a weak handle to an
     /// invisible worktree, so they live as long as the graph holds them here.
     opened_worktrees: HashMap<PathBuf, Entity<Worktree>>,
-    opening_worktrees: HashMap<PathBuf, Task<()>>,
+    opening_worktrees: HashMap<PathBuf, Shared<Task<()>>>,
+    /// A menu action on another worktree's uncommitted row, waiting for the
+    /// worktree to be opened.
+    _uncommitted_row_action_task: Option<Task<()>>,
     /// A linked worktree picked in the repository menu before the git store had a repository
     /// for it. The graph moves to that repository as soon as it appears.
     pending_worktree_selection: Option<PathBuf>,
@@ -2783,6 +2786,7 @@ impl GitGraph {
             last_worktree_probe: None,
             opened_worktrees: HashMap::default(),
             opening_worktrees: HashMap::default(),
+            _uncommitted_row_action_task: None,
             pending_worktree_selection: None,
         };
 
@@ -5727,7 +5731,7 @@ impl GitGraph {
                 .log_err();
             }
         });
-        self.opening_worktrees.insert(path, task);
+        self.opening_worktrees.insert(path, task.shared());
     }
 
     /// Probes the repository's other worktrees in the background: whether
@@ -6440,17 +6444,95 @@ impl GitGraph {
         cx.notify();
     }
 
-    /// Opens the project diff on `repository`'s changes. Another worktree's
-    /// changes are opened at their first file, since the project diff
-    /// otherwise shows the project's active repository.
+    /// Runs `action` on the repository of the graph's own working tree, or of
+    /// the other `worktree` given. One that isn't open in the project yet is
+    /// selected, which opens it, and `action` runs once its status is known:
+    /// before that there is nothing to diff or stash.
+    fn with_uncommitted_repository(
+        &mut self,
+        worktree: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: fn(&mut Self, Entity<Repository>, &mut Window, &mut Context<Self>),
+    ) {
+        let Some(path) = worktree else {
+            if let Some(repository) = self.get_repository(cx) {
+                action(self, repository, window, cx);
+            }
+            return;
+        };
+        if let Some(repository) = self.changed_repository_at(&path, cx) {
+            action(self, repository, window, cx);
+            return;
+        }
+        if let Some(row) = self
+            .graph_data
+            .uncommitted_rows
+            .iter()
+            .position(|row| row.worktree.as_ref() == Some(&path))
+        {
+            self.select_uncommitted_row(row, cx);
+        }
+        let opening = self.opening_worktrees.get(&path).cloned();
+        self._uncommitted_row_action_task = Some(cx.spawn_in(window, async move |this, cx| {
+            if let Some(opening) = opening {
+                opening.await;
+            }
+            // The first scan of the worktree gives the git store its repository,
+            // whose status is the first job in its queue.
+            let scan = this
+                .read_with(cx, |this, cx| {
+                    let worktree = this.opened_worktrees.get(&path)?.read(cx);
+                    Some(worktree.as_local()?.scan_complete())
+                })
+                .ok()
+                .flatten();
+            if let Some(scan) = scan {
+                scan.await;
+            }
+            let status = this
+                .update(cx, |this, cx| {
+                    let repository = this.repository_entity_at(&path, cx)?;
+                    Some(repository.update(cx, |repository, _| repository.barrier()))
+                })
+                .ok()
+                .flatten();
+            if let Some(status) = status {
+                status.await.log_err();
+            }
+            this.update_in(cx, |this, window, cx| {
+                if let Some(repository) = this.changed_repository_at(&path, cx) {
+                    action(this, repository, window, cx);
+                }
+            })
+            .log_err();
+        }));
+    }
+
+    fn changed_repository_at(&self, path: &Path, cx: &App) -> Option<Entity<Repository>> {
+        self.repository_entity_at(path, cx).filter(|repository| {
+            repository
+                .read(cx)
+                .cached_status()
+                .any(|entry| entry.status.has_changes())
+        })
+    }
+
+    /// Opens the project diff on `repository`'s changes. Those of another
+    /// repository than the project's active one, which the project diff
+    /// otherwise shows, are opened at their first file.
     fn open_uncommitted_diff(
         &self,
         repository: Option<Entity<Repository>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let active_repository = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).project().read(cx).active_repository(cx));
         let project_path = repository
-            .filter(|repository| repository.read(cx).id != self.repo_id)
+            .filter(|repository| Some(repository) != active_repository.as_ref())
             .and_then(|repository| {
                 let repository = repository.read(cx);
                 let first = repository
@@ -8903,6 +8985,111 @@ impl GitGraph {
         self.set_context_menu(context_menu, position, Some(index), window, cx);
     }
 
+    /// The menu of an "Uncommitted Changes" row. Only a linked worktree can be
+    /// removed, so neither the graph's own row nor the main checkout's offers it.
+    fn deploy_uncommitted_row_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.graph_data.uncommitted_rows.get(index).cloned() else {
+            return;
+        };
+        let worktree = row.worktree.as_ref().and_then(|path| {
+            let repository = self.get_repository(cx)?.read(cx);
+            let worktree = repository
+                .linked_worktrees()
+                .iter()
+                .find(|worktree| &worktree.path == path)?;
+            let graph_worktree = GraphWorktree {
+                name: worktree
+                    .directory_name(repository.main_worktree_abs_path(), repository.path_style)
+                    .into(),
+                branch_name: worktree
+                    .branch_name()
+                    .map(|branch| SharedString::from(branch.to_string())),
+                path: worktree.path.clone(),
+            };
+            Some((
+                graph_worktree,
+                worktree.is_main,
+                self.worktree_row_label(path, cx),
+            ))
+        });
+        let git_graph = cx.entity();
+        let context_menu = ContextMenu::build(window, cx, move |menu, window, _| {
+            let menu = menu
+                .when_some(worktree.as_ref(), |menu, (_, _, label)| {
+                    menu.header(format!("Worktree {label}"))
+                })
+                .entry("Open Changes", None, {
+                    let worktree = row.worktree.clone();
+                    window.handler_for(&git_graph, move |this, window, cx| {
+                        this.with_uncommitted_repository(
+                            worktree.clone(),
+                            window,
+                            cx,
+                            |this, repository, window, cx| {
+                                this.open_uncommitted_diff(Some(repository), window, cx)
+                            },
+                        );
+                    })
+                })
+                .entry("Stash All", None, {
+                    let worktree = row.worktree.clone();
+                    window.handler_for(&git_graph, move |this, window, cx| {
+                        this.with_uncommitted_repository(
+                            worktree.clone(),
+                            window,
+                            cx,
+                            |this, repository, window, cx| {
+                                with_git_panel(
+                                    &this.workspace,
+                                    Some(repository),
+                                    window,
+                                    cx,
+                                    |panel, repository, window, cx| {
+                                        panel.stash_all_in(repository, window, cx)
+                                    },
+                                )
+                            },
+                        );
+                    })
+                });
+            let Some((worktree, is_main, _)) = worktree else {
+                return menu;
+            };
+            let menu = menu.separator().entry("Copy Path", None, {
+                let path = worktree.path.to_string_lossy().into_owned();
+                move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+            });
+            if is_main {
+                return menu.entry("Switch to Worktree", None, move |window, cx| {
+                    Self::switch_to_worktree(&worktree, window, cx);
+                });
+            }
+            let menu = Self::add_worktree_entries(menu, worktree.clone(), &git_graph, window);
+            let Some(branch_name) = worktree.branch_name else {
+                return menu;
+            };
+            menu.entry(
+                "Remove Worktree and Delete Branch…",
+                None,
+                window.handler_for(&git_graph, move |this, window, cx| {
+                    this.remove_worktree_and_delete_branch(
+                        branch_name.to_string(),
+                        worktree.path.clone(),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+        });
+        self.set_context_menu(context_menu, position, Some(index), window, cx);
+    }
+
     fn add_worktree_entries(
         menu: ContextMenu,
         worktree: GraphWorktree,
@@ -8940,6 +9127,37 @@ impl GitGraph {
         )
     }
 
+    /// What the confirmation of a worktree's removal says: what is lost, then
+    /// `consequence`, then whether the worktree is locked, since the removal
+    /// overrides the lock.
+    fn worktree_removal_detail(&self, path: &Path, consequence: &str, cx: &App) -> String {
+        let losses = match self.worktree_changed_file_count(path, cx) {
+            0 => "any uncommitted changes in it".to_string(),
+            1 => "1 uncommitted file in it".to_string(),
+            count => format!("{count} uncommitted files in it"),
+        };
+        let mut detail = format!(
+            "The worktree at {} is deleted along with {losses}{consequence}",
+            path.display()
+        );
+        let locked = self.get_repository(cx).and_then(|repository| {
+            repository
+                .read(cx)
+                .linked_worktrees()
+                .iter()
+                .find(|worktree| worktree.path == path)
+                .and_then(|worktree| worktree.locked.clone())
+        });
+        if let Some(reason) = locked {
+            detail.push_str("\n\nThis worktree is locked");
+            if !reason.is_empty() {
+                detail.push_str(&format!(" ({reason})"));
+            }
+            detail.push_str(". An agent may still be working in it.");
+        }
+        detail
+    }
+
     fn remove_worktree(
         &mut self,
         worktree: GraphWorktree,
@@ -8949,17 +9167,11 @@ impl GitGraph {
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
-        let detail = match &worktree.branch_name {
-            Some(branch_name) => format!(
-                "The worktree at {} is deleted along with any uncommitted changes in it. Its \
-                 branch {branch_name} is kept.",
-                worktree.path.display()
-            ),
-            None => format!(
-                "The worktree at {} is deleted along with any uncommitted changes in it.",
-                worktree.path.display()
-            ),
+        let consequence = match &worktree.branch_name {
+            Some(branch_name) => format!(". Its branch {branch_name} is kept."),
+            None => ".".to_string(),
         };
+        let detail = self.worktree_removal_detail(&worktree.path, &consequence, cx);
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Remove worktree {}?", worktree.name),
@@ -9048,10 +9260,10 @@ impl GitGraph {
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
-        let detail = format!(
-            "The worktree at {} is deleted along with any uncommitted changes in it, and the \
-             branch is deleted even if it hasn't been merged.",
-            worktree_path.display()
+        let detail = self.worktree_removal_detail(
+            &worktree_path,
+            ", and the branch is deleted even if it hasn't been merged.",
+            cx,
         );
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -10805,7 +11017,9 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_uncommitted_row(entry_idx) {
+        if self.is_uncommitted_row(entry_idx) {
+            self.deploy_uncommitted_row_context_menu(event.position, entry_idx, window, cx);
+        } else {
             self.deploy_entry_context_menu(event.position, entry_idx, None, window, cx);
         }
         cx.stop_propagation();
@@ -16892,6 +17106,7 @@ mod tests {
                     sha: sha.to_string().into(),
                     is_main: false,
                     is_bare: false,
+                    locked: None,
                 },
             )
             .await;
@@ -17105,5 +17320,143 @@ mod tests {
             assert!(!graph.uncommitted_selected);
             assert_eq!(graph.selected_entry_idx, Some(2));
         });
+    }
+
+    fn right_click_row(git_graph: &Entity<GitGraph>, row: usize, cx: &mut gpui::VisualTestContext) {
+        git_graph.update_in(cx, |graph, window, cx| {
+            let event = MouseDownEvent {
+                button: MouseButton::Right,
+                position: point(px(20.), px(20.)),
+                ..Default::default()
+            };
+            graph.handle_entry_secondary_mouse_down(row, &event, window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_uncommitted_rows_have_a_context_menu(cx: &mut TestAppContext) {
+        let (git_graph, project, _, cx) = graph_with_linked_worktrees(cx).await;
+        let feature_path = PathBuf::from(util::path!("/worktrees/feature"));
+        let workspace = git_graph.read_with(&*cx, |graph, _| graph.workspace.upgrade().unwrap());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+        });
+        cx.run_until_parked();
+
+        // The graph's own row.
+        right_click_row(&git_graph, 0, cx);
+        assert!(cx.debug_bounds("MENU_ITEM-Open Changes").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Stash All").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Switch to Worktree").is_none());
+        assert!(cx.debug_bounds("MENU_ITEM-Remove Worktree…").is_none());
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Remove Worktree and Delete Branch…")
+                .is_none()
+        );
+
+        // The row of the worktree on `feature`.
+        right_click_row(&git_graph, 1, cx);
+        for selector in [
+            "MENU_ITEM-Open Changes",
+            "MENU_ITEM-Stash All",
+            "MENU_ITEM-Copy Path",
+            "MENU_ITEM-Switch to Worktree",
+            "MENU_ITEM-Remove Worktree…",
+            "MENU_ITEM-Remove Worktree and Delete Branch…",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+
+        // An action on a worktree that isn't open yet opens it and then runs
+        // on that worktree's repository.
+        git_graph.update_in(cx, |graph, window, cx| {
+            assert!(graph.repository_at(&feature_path, cx).is_none());
+            graph.with_uncommitted_repository(
+                Some(feature_path.clone()),
+                window,
+                cx,
+                |graph, repository, window, cx| {
+                    assert_eq!(
+                        repository.read(cx).work_directory_abs_path.as_ref(),
+                        Path::new(util::path!("/worktrees/feature"))
+                    );
+                    graph.open_uncommitted_diff(Some(repository), window, cx);
+                },
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(&*cx, |workspace, cx| {
+            let diff = workspace
+                .items_of_type::<ProjectDiff>(cx)
+                .next()
+                .expect("the diff is opened");
+            let repository = diff.read(cx).repo(cx).expect("the diff has a repository");
+            assert_eq!(
+                repository.read(cx).work_directory_abs_path.as_ref(),
+                feature_path.as_path()
+            );
+            assert_ne!(
+                project.read(cx).active_repository(cx),
+                Some(repository),
+                "the project's active repository is another one"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_worktree_removal_confirmation_names_losses_and_lock(cx: &mut TestAppContext) {
+        let (git_graph, project, _, cx) = graph_with_linked_worktrees(cx).await;
+        let feature_path = PathBuf::from(util::path!("/worktrees/feature"));
+        let fs = project.read_with(&*cx, |project, _| project.fs().clone());
+        let remove = |cx: &mut gpui::VisualTestContext, with_branch: bool| {
+            git_graph.update_in(cx, |graph, window, cx| {
+                if with_branch {
+                    graph.remove_worktree_and_delete_branch(
+                        "feature".to_string(),
+                        feature_path.clone(),
+                        window,
+                        cx,
+                    );
+                } else {
+                    let worktree = GraphWorktree {
+                        name: "feature".into(),
+                        branch_name: Some("feature".into()),
+                        path: feature_path.clone(),
+                    };
+                    graph.remove_worktree(worktree, window, cx);
+                }
+            });
+            let (_, detail) = cx.pending_prompt().expect("the removal is confirmed first");
+            cx.simulate_prompt_answer("Cancel");
+            cx.run_until_parked();
+            detail
+        };
+
+        let detail = remove(cx, false);
+        assert!(detail.contains("1 uncommitted file in it. Its branch feature is kept."));
+        assert!(!detail.contains("locked"));
+
+        fs.write(
+            Path::new(util::path!("/project/.git/worktrees/feature/locked")),
+            b"claude agent",
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        for with_branch in [false, true] {
+            let detail = remove(cx, with_branch);
+            assert!(detail.contains("1 uncommitted file in it"), "{detail}");
+            assert!(
+                detail.contains(
+                    "This worktree is locked (claude agent). An agent may still be working in it."
+                ),
+                "{detail}"
+            );
+        }
+        assert!(
+            fs.is_dir(&feature_path).await,
+            "canceling keeps the worktree"
+        );
     }
 }
