@@ -73,7 +73,10 @@ pub fn local_media_path(link: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     }
 
     let mut texts = Vec::new();
-    if link.len() > 5 && link[..5].eq_ignore_ascii_case("file:") {
+    if link
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
         if let Ok(url) = url::Url::parse(link)
             && let Ok(path) = url.to_file_path()
             && let Some(path) = path.to_str()
@@ -1418,6 +1421,8 @@ mod tests {
         assert_eq!(local_media_path("notes.txt", &roots), None);
         assert_eq!(local_media_path("missing.png", &roots), None);
         assert_eq!(local_media_path("https://example.com/a.png", &roots), None);
+        // Byte 5, where a `file:` prefix would end, is inside the ellipsis.
+        assert_eq!(local_media_path("yus…@example.com", &roots), None);
 
         std::fs::remove_dir_all(&directory).unwrap();
     }
